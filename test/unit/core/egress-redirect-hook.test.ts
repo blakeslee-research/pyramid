@@ -13,6 +13,10 @@ import { describe, expect, it } from 'vitest';
 import { parseConfig } from '../../../src/core/config';
 import { createEgress, type DavHttpRequest, type Egress } from '../../../src/core/egress';
 import { BridgeError } from '../../../src/core/errors';
+import { ICLOUD_SERVERS, type PasswordOwner } from '../../../src/core/provider-endpoints';
+import { accountPasswordRefOf, sealAccountPassword } from '../../../src/core/secrets';
+import { linkedEnvFor } from '../../fakes/fake-linked';
+import { FakeState } from '../../fakes/fake-state';
 import { noNetworkConnect, testEnv } from '../../fakes/test-deps';
 
 /** One scripted answer. `nullBody` (section B only) answers without a body, as a 204 or 304 must; the pinned corpus of
@@ -229,5 +233,67 @@ describe('B. with the hook', () => {
     const f: Fixture = { name: 'x', req: req('PUT'), hops: [{ status: 307, location: P43 }, { status: 201 }] };
     const withHook = await run(f, { onRedirect: (n: string) => n === P43 });
     expect(withHook).toBe(await run(f));
+  });
+});
+
+describe('S5a: redirects of a request with a login (R5)', () => {
+  const REJECTED = { code: 'upstream_unavailable', reason: 'redirect_rejected' };
+  const P43 = 'https://p43-caldav.icloud.com/123/calendars/home/x.ics';
+  const LOGIN: PasswordOwner = {
+    account: 'fastmail',
+    endpoints: {
+      kind: 'standard', user: 'alice@example.org', smtpUser: null, mail: null,
+      calendar: { root: 'https://dav.example.net/', hosts: ['dav2.example.net'] }, contacts: { root: 'https://cards.example.net/', hosts: [] },
+    },
+  };
+  const FROM = 'https://dav.example.net/cal/x.ics';
+
+  async function go(hops: readonly Hop[], login: PasswordOwner, extra: Partial<DavHttpRequest> = {}): Promise<{ urls: string[]; auth: string[]; outcome: unknown }> {
+    const state = new FakeState();
+    const env = testEnv({ ...linkedEnvFor(state) });
+    await state.secretPut(await accountPasswordRefOf(login), await sealAccountPassword(env, 'fake-provider-pw', login));
+    const urls: string[] = [];
+    const auth: string[] = [];
+    const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      urls.push(String(input));
+      auth.push(new Headers(init?.headers).get('authorization') ?? '');
+      const hop = hops[Math.min(urls.length - 1, hops.length - 1)]!;
+      return new Response(hop.nullBody === true ? null : 'x', { status: hop.status, headers: hop.location ? { Location: hop.location } : {} });
+    }) as typeof fetch;
+    const e = createEgress(env, parseConfig(env), { fetch: f, connect: noNetworkConnect });
+    const outcome = await e.davFetch(req('PROPFIND', { url: FROM, login, ...extra })).then((r) => ({ status: r.status, finalUrl: r.finalUrl }),
+      (x: BridgeError) => ({ code: x.code, reason: x.detail.reason }));
+    return { urls, auth, outcome };
+  }
+
+  it('follows a redirect to the account\'s listed hosts, with the same account\'s password', async () => {
+    const r = await go([{ status: 301, location: 'https://dav2.example.net/home/' }, { status: 302, location: '/other/' }, { status: 207 }], LOGIN);
+    expect(r.urls).toEqual([FROM, 'https://dav2.example.net/home/', 'https://dav2.example.net/other/']);
+    expect(r.auth).toEqual(Array(3).fill(`Basic ${btoa('alice@example.org:fake-provider-pw')}`));
+    expect(r.outcome).toEqual({ status: 207, finalUrl: 'https://dav2.example.net/other/' });
+  });
+
+  it('refuses every other host, iCloud\'s and the account\'s own contacts server included, and sends nothing there', async () => {
+    for (const to of ['https://evil.example/', '//evil.example/x', 'https://caldav.icloud.com/', 'https://cards.example.net/', 'http://dav.example.net/',
+      'https://dav.example.net:8443/', 'https://u:p@dav.example.net/', 'https://dav.example.net.evil.example/', 'https://127.0.0.1/']) {
+      const r = await go([{ status: 307, location: to }, { status: 207 }], LOGIN);
+      expect(r, to).toMatchObject({ urls: [FROM], outcome: REJECTED });
+    }
+  });
+
+  it('a listed host is still shown to the write hook, which may refuse it', async () => {
+    const shown: string[] = [];
+    const r = await go([{ status: 307, location: 'https://dav2.example.net/cal/x.ics' }, { status: 201 }], LOGIN,
+      { method: 'GET', body: undefined, onRedirect: (n) => { shown.push(n); return false; } });
+    expect(shown).toEqual(['https://dav2.example.net/cal/x.ics']);
+    expect(r).toMatchObject({ urls: [FROM], outcome: REJECTED });
+  });
+
+  it('an Apple Account\'s request may follow Apple\'s partitions of the same service only', async () => {
+    const apple: PasswordOwner = { account: 'second', endpoints: { ...LOGIN.endpoints, kind: 'icloud', calendar: ICLOUD_SERVERS.calendar, contacts: null } };
+    const ok = await go([{ status: 301, location: P43 }, { status: 207 }], apple, { url: 'https://caldav.icloud.com/' });
+    expect(ok.urls).toEqual(['https://caldav.icloud.com/', P43]);
+    const other = await go([{ status: 301, location: 'https://p7-contacts.icloud.com/x/' }, { status: 207 }], apple, { url: 'https://caldav.icloud.com/' });
+    expect(other).toMatchObject({ urls: ['https://caldav.icloud.com/'], outcome: REJECTED });
   });
 });

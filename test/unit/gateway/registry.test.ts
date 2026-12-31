@@ -92,13 +92,18 @@ describe('CONNECTOR_DECLS and CONNECTOR_BASES', () => {
     }
   });
 
-  it('the iCloud DAV presets share their base\'s route list (the same frozen object) and differ from it only in hosts, settings and labels', () => {
+  it('the iCloud DAV presets differ from their base only in hosts, settings, labels and, since S5a, their narrower paths', () => {
     for (const [preset, base] of [['icloud-calendar', 'caldav'], ['icloud-contacts', 'carddav']] as const) {
       const p = decl(preset).egress.http![0]!;
       const b = decl(base).egress.http![0]!;
-      expect(p.routes).toBe(b.routes);
-      const strip = (e: HttpEndpoint): Record<string, unknown> => { const { host: _h, alsoHosts: _a, extraHostsSetting: _x, ...rest } = e; return rest; };
+      expect(Object.isFrozen(p.routes)).toBe(true);
+      // The generic base also asks /.well-known (S5a); every other route is the same but for its path.
+      const strip = (e: HttpEndpoint): Record<string, unknown> => {
+        const { host: _h, alsoHosts: _a, extraHostsSetting: _x, routes, ...rest } = e;
+        return { ...rest, routes: routes.filter((r) => r.name !== 'well-known').map(({ path: _p, ...r }) => r) };
+      };
       expect(strip(p)).toEqual(strip(b));
+      expect(p.routes.map((r) => r.name)).not.toContain('well-known');
       expect(decl(preset).limits).toEqual(decl(base).limits);
       expect(decl(preset).auth).toEqual(decl(base).auth);
       expect(decl(preset).baseCapabilities).toEqual(decl(base).baseCapabilities);
@@ -212,11 +217,19 @@ function dialectProblems(src: string): string[] {
 
 describe('route specs (C§3 manifest rules; plan §5(e))', () => {
   it('every path compiles anchored, stays in the simple dialect, and names every item/owner group it declares', () => {
+    // S5a: the two generic DAV connectors take any server's layout, so their paths repeat a whole `segment/`. The segment
+    // class holds no '/', so each repetition ends at a delimiter and cannot be split two ways (and the real matcher runs in
+    // linear time). Only these exact fragments, and only in these two declarations, are taken out before the dialect check.
+    const SEG = '[A-Za-z0-9_~%@+=,:-][A-Za-z0-9._~%@+=,:-]{0,254}';
+    const WIDE = [`(?:${SEG}/){0,7}`, `(?:${SEG}/){0,8}`, `(?:${SEG}/?)?`];
+    expect(new RegExp(`^(?:${SEG})$`).test('a/b')).toBe(false);
+    const dialectSource = (id: string, path: string): string =>
+      (id === 'caldav' || id === 'carddav' ? WIDE.reduce((p, f) => p.split(f).join(''), path) : path);
     for (const [id, d] of DECLS) {
       for (const r of routesOf(d)) {
         const at = `${id} ${r.name}`;
         expect(() => anchored(r), at).not.toThrow();
-        expect(dialectProblems(r.path), at).toEqual([]);
+        expect(dialectProblems(dialectSource(id, r.path)), at).toEqual([]);
         const groups = groupsOf(r.path);
         expect(new Set(groups).size, at).toBe(groups.length);
         if (r.item !== undefined) expect(groups, at).toContain(r.item);
@@ -388,7 +401,7 @@ describe('limits equal today\'s enforced constants', () => {
 // Representative requests and near misses
 
 interface Case {
-  /** Connectors whose route list is checked (a DAV preset shares its base's list). */
+  /** Connectors whose route list is checked. */
   readonly ids: readonly string[];
   readonly route: string;
   /** Path-and-query strings of the shape today's code builds (recording / fixtures / tests). */
@@ -399,8 +412,8 @@ interface Case {
   readonly captures?: Readonly<Record<string, string>>;
 }
 
-const CAL = ['caldav', 'icloud-calendar'];
-const CARD = ['carddav', 'icloud-contacts'];
+const CAL = ['icloud-calendar'];
+const CARD = ['icloud-contacts'];
 const UUID = '0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D';
 const SIZE_EXPAND = "$expand=singleValueExtendedProperties(%24filter%3Did%20eq%20%27Integer%200x0E08%27)";
 const LIST_SELECT = '$select=id,receivedDateTime,from,toRecipients,ccRecipients,subject,bodyPreview,isRead,isDraft,flag,hasAttachments';
@@ -439,6 +452,32 @@ const CASES: readonly Case[] = [
       '/123/carddavhome/card/readme.txt', '/123/carddavhome/x.vcf', '/123/carddavhome/other/out.vcf/x'],
     captures: { owner: 'card', item: 'bridge.vcf' },
   })),
+  // S5a: the generic DAV connectors, any server's layout (and iCloud's shapes are among them). A path is held to at most
+  // 8 segments before an item's collection, to clean segments, and to the item's extension.
+  ...(['caldav', 'carddav'] as const).flatMap((id): Case[] => {
+    const cal = id === 'caldav';
+    const ext = cal ? 'ics' : 'vcf';
+    const other = cal ? 'vcf' : 'ics';
+    const deep = '/a/b/c/d/e/f/g/h/i/';
+    const root = ['/', '/remote.php/dav/', '/owner/', '/123/principal/', '/remote.php/dav/principals/users/owner/'];
+    const rootMiss = [deep, '/../', '/a/./', '//', '/a//b/', '/.hidden/', '/.well-known/caldav'];
+    const collections = ['/owner/work/', '/remote.php/dav/calendars/owner/work/', `/123/calendars/${UUID}/`];
+    const collectionMiss = [deep, '/', '/owner/work', '/owner/../', '/owner/./', '/owner//', '/.hidden/'];
+    const items = [`/owner/work/PLAIN-1.${ext}`, `/remote.php/dav/x/owner/work/abc%40example.com.${ext}`, `/c/X.${ext.toUpperCase()}`];
+    const itemMiss = [`${deep}x.${ext}`, `/x.${ext}`, '/owner/work/.' + ext, `/owner/work/x.${other}`, `/owner/work/x.${ext}/`, `/owner/../x.${ext}`, `/owner/./x.${ext}`, `/owner//x.${ext}`];
+    return [
+      { ids: [id], route: 'principal', ok: root, miss: rootMiss },
+      { ids: [id], route: 'home-set', ok: root, miss: rootMiss },
+      { ids: [id], route: 'well-known', ok: [`/.well-known/${id}`], miss: [`/.well-known/${cal ? 'carddav' : 'caldav'}`, `/.well-known/${id}/`, `/.well-known/../${id}`, `/a/.well-known/${id}`] },
+      { ids: [id], route: 'home-list', ok: ['/', '/123/calendars/', '/remote.php/dav/calendars/owner/'], miss: [deep, '/123/calendars', '/123/../', '/./', '//'] },
+      ...(cal ? ['calendar-probe', 'events-query'] : ['book-list', 'multiget']).map((name): Case => ({
+        ids: [id], route: name, ok: collections, miss: collectionMiss, captures: { owner: 'work' },
+      })),
+      ...(cal ? ['event-get', 'event-etag', 'event-create', 'event-put', 'event-delete'] : ['card-get', 'card-etag', 'card-create', 'card-put', 'card-delete']).map((name): Case => ({
+        ids: [id], route: name, ok: items, miss: itemMiss, captures: { owner: 'work', item: `PLAIN-1.${ext}` },
+      })),
+    ];
+  }),
   // Microsoft Graph (src/linked/graph.ts; the equivalence recording)
   {
     ids: ['graph-mail'], route: 'folders',
@@ -617,6 +656,22 @@ describe('representative requests (plain anchored RegExp stand-in for the route 
       }
     }
     expect(dotRows).toEqual(DOT_ID_ROWS);
+  });
+
+  it('S5a: on the wide routes of the generic DAV connectors the REAL checker still refuses a dot segment or an encoded dot or slash', async () => {
+    const { bindSettings, checkRequest, compileManifest } = await import('../../../src/gateway/routes');
+    for (const [id, route, ext] of [['caldav', 'event-get', 'ics'], ['carddav', 'card-get', 'vcf']] as const) {
+      const compiled = compileManifest(CONNECTOR_DECLS[id], 'pyramid.example.net');
+      if (!compiled.ok) throw new Error(`${id} does not compile`);
+      const bound = bindSettings(compiled.manifest, { root: 'https://dav.example.net/' });
+      if (!bound.ok) throw new Error(`${id} does not bind`);
+      const check = (path: string): unknown => checkRequest(bound.checker, id, { route, method: 'GET', path });
+      expect(check(`/a/b/x.${ext}`), id).toMatchObject({ ok: true });
+      for (const [path, rule] of [[`/a/../x.${ext}`, 'path_dot_segment'], [`/a/%2e%2e/x.${ext}`, 'path_encoded_dot'], [`/a/b%2Fc/x.${ext}`, 'path_encoded_separator'],
+        [`/a/%252e/x.${ext}`, 'path_double_encoding'], [`/a//x.${ext}`, 'path_empty_segment']] as const) {
+        expect(check(path), `${id} ${path}`).toMatchObject({ ok: false, reason: 'route_refused', rule });
+      }
+    }
   });
 
   it('query keys outside a route\'s list fail the stand-in (a smuggled key, or any key on a query-less route)', () => {

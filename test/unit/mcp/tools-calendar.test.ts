@@ -12,6 +12,7 @@
 //  - the outcome sentences name the account's label ("Created in iCloud.", "Deleted from iCloud.", "Response saved in iCloud.");
 //  - an etag may have up to 512 characters (was 256).
 import { afterEach, describe, expect, it } from 'vitest';
+import { CALENDAR_TOOLS, explainCalendarWrite, unexpandedNote } from '../../../src/categories/calendar/tools';
 import { untrusted } from '../../../src/core/content';
 import { BridgeError } from '../../../src/core/errors';
 import type { CalendarWriteResult } from '../../../src/core/services';
@@ -319,5 +320,31 @@ describe('D-1: recurring events the bridge could not expand are pointed out in p
     const { result } = enveloped(await callTool(h, 'calendar_get_event', { eventId: EVT }));
     expect(result.recurrenceUnexpanded).toBe(true);
     expect(result.note).toMatch(/repeat rule could not be expanded safely/);
+  });
+});
+
+describe('S5a: the texts for an account that is not at Apple', () => {
+  const result = (decision: CalendarWriteResult['gate']): CalendarWriteResult => written(decision);
+
+  it('promise no email and name no Apple program; iCloud\'s are what they were', () => {
+    const stripped = result({ decision: 'stripped', removed: ['x@example.net'] });
+    expect(explainCalendarWrite(stripped, 'created', 'iCloud').outcome).toContain('The owner can invite them from Apple Calendar.');
+    expect(explainCalendarWrite(stripped, 'created', 'Box', false).outcome).toContain('The owner can invite them from your calendar app.');
+    const allowed = result({ decision: 'allow', attendees: ['friend@example.org'] });
+    for (const kind of ['created', 'updated', 'deleted', 'responded'] as const) {
+      expect(explainCalendarWrite(allowed, kind, 'Box', false).outcome, kind).not.toMatch(/will email|notifies the organizer|Apple/);
+    }
+    expect(unexpandedNote(0)).toContain('Check recurring events in Apple Calendar on a device.');
+    expect(unexpandedNote(0, 'your calendar app')).toContain('Check recurring events in your calendar app on a device.');
+  });
+
+  it('a listing with an item of another account says so; one of iCloud\'s alone does not', () => {
+    const spec = CALENDAR_TOOLS.find((t) => t.name === 'calendar_list_events')!;
+    if (spec.targeting !== 'fanout') throw new Error('targeting');
+    const note = (accounts: readonly string[], skipped = 0): unknown =>
+      spec.summarize!({ items: accounts.map((account) => ({ account, recurrenceUnexpanded: true })), skipped }).note;
+    expect(note(['icloud'])).toContain('in Apple Calendar on a device');
+    expect(note([], 1)).toContain('in Apple Calendar on a device');
+    expect(note(['icloud', 'box'])).toContain('in your calendar app on a device');
   });
 });

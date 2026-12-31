@@ -1,5 +1,6 @@
 // Egress — the ONLY module that imports 'cloudflare:sockets' or calls fetch() for upstream traffic (DESIGN §6.5, SEC-23).
-// Targets are hard-coded; no env var can change them. `impl` (tests only) replaces just the final I/O call;
+// iCloud's targets are hard-coded; an account at another provider names servers the owner saved, and they are checked here
+// again before any socket or request. No env var can change either. `impl` (tests only) replaces just the final I/O call;
 // every validation below always runs.
 import { connect as socketConnect } from 'cloudflare:sockets';
 import type { Config } from './config';
@@ -7,8 +8,9 @@ import { htmlToSafeFullText, sanitizeBodyText } from './content';
 import type { Env } from './env';
 import { BridgeError } from './errors';
 import { withRetry } from './retry';
-import { checkWebHost, webHeaderNameProblem } from './owner-host';
-import { appClientSecret, basicAuthorization, webToolKey } from './secrets';
+import { checkProviderHost, checkWebHost, webHeaderNameProblem } from './owner-host';
+import { davHostAllowed, tcpTargetOf, type PasswordOwner } from './provider-endpoints';
+import { accountBasic, appClientSecret, basicAuthorization, webToolKey } from './secrets';
 import type { ByteTransport } from './transport';
 import type { WebAuth, WebMethod } from '../settings/web-doc';
 
@@ -39,11 +41,23 @@ export interface DavHttpRequest {
    * as before. The connector handles pass it for write routes only (through DavClient.send).
    */
   onRedirect?: (next: string) => boolean;
+  /**
+   * S5a: the account the request belongs to, when it is not iCloud with the Worker secret (passwordLoginOf). ONE object
+   * decides both where the request may go (davHostAllowed, for every redirect too) and which password it carries, so a
+   * password never reaches a host it was not stored for. Absent (the property is then not set at all): iCloud's pinned hosts
+   * and the Worker secret, exactly as before.
+   */
+  login?: PasswordOwner;
 }
 export interface DavHttpResponse { status: number; headers: Headers; body: string; finalUrl: string }
 
 export interface Egress {
-  openTcp(service: TcpService, timeoutMs: number): Promise<ByteTransport>;
+  /**
+   * An open connection to the mail server of `login` (S5a: IMAP on 993 with TLS from the start; SMTP on 465 the same, or on
+   * 587 for STARTTLS), or, without `login`, to iCloud's (TCP_TARGETS), exactly as before. The caller signs in on it with the
+   * password of the SAME login object and no other.
+   */
+  openTcp(service: TcpService, timeoutMs: number, login?: PasswordOwner): Promise<ByteTransport>;
   davFetch(req: DavHttpRequest): Promise<DavHttpResponse>;
   linkedFetch(req: LinkedHttpRequest): Promise<LinkedHttpResponse>;
 }
@@ -180,8 +194,13 @@ const MAX_REDIRECTS = 3;
 const USER_AGENT = 'icloud-mcp-bridge/1';
 const CONNECT_POLICY = { attempts: 3, baseMs: 250, maxMs: 2000 } as const;
 
-/** Wraps a workerd socket as a ByteTransport. STARTTLS keeps the pinned hostname. */
-function wrapSocket(socket: Socket, hostname: string, canStartTls: boolean): ByteTransport {
+/**
+ * Wraps a workerd socket as a ByteTransport. STARTTLS is called WITHOUT options: the runtime then checks the certificate
+ * against the host name given to connect() (workerd src/workerd/api/sockets.c++ Socket::startTls: the accepted name is the
+ * connect host unless `expectedServerHostname` replaces it), which is the name we want. That option is documented as not
+ * supported (Cloudflare's TCP sockets page, 2026-12-22) and workerd has a switch that makes it throw, so it is not passed.
+ */
+function wrapSocket(socket: Socket, canStartTls: boolean): ByteTransport {
   const t: ByteTransport = {
     readable: socket.readable as ReadableStream<Uint8Array>,
     writable: socket.writable as WritableStream<Uint8Array>,
@@ -190,16 +209,47 @@ function wrapSocket(socket: Socket, hostname: string, canStartTls: boolean): Byt
     close: () => socket.close(),
   };
   if (canStartTls) {
-    return { ...t, startTls: () => wrapSocket(socket.startTls({ expectedServerHostname: hostname }), hostname, false) };
+    return { ...t, startTls: () => wrapSocket(socket.startTls(), false) };
   }
   return t;
 }
 
 const defaultConnect: ConnectFn = (addr, opts) =>
-  wrapSocket(socketConnect(addr, { secureTransport: opts.secureTransport, allowHalfOpen: false }), addr.hostname, opts.secureTransport === 'starttls');
+  wrapSocket(socketConnect(addr, { secureTransport: opts.secureTransport, allowHalfOpen: false }), opts.secureTransport === 'starttls');
 
-/** Validates a DAV URL against the pin; returns the parsed URL (fragment removed) or null. */
-function validateDavUrl(raw: string): URL | null {
+/** Whether `login` has the shape of a PasswordOwner (it comes from the request's validated settings; anything else is a bug). */
+function isLogin(login: unknown): login is PasswordOwner {
+  const e = login !== null && typeof login === 'object' ? (login as { endpoints?: unknown }).endpoints : null;
+  return e !== null && typeof e === 'object' && ((e as { kind?: unknown }).kind === 'standard' || (e as { kind?: unknown }).kind === 'icloud');
+}
+
+/**
+ * The one socket `login`'s account may open for `service` (S5a rules R1, R2 and R4), or null. Kind 'icloud': exactly
+ * TCP_TARGETS. Kind 'standard': the account's own server, its host checked again here (it was checked when it was saved), on
+ * 993 or 465 with TLS from the start or on 587 for STARTTLS; no other port and no plain-text mode exists.
+ */
+function loginTcpTarget(login: PasswordOwner, service: TcpService, publicHostname: string):
+  { hostname: string; port: number; secureTransport: 'on' | 'starttls' } | null {
+  const t = isLogin(login) ? tcpTargetOf(login, service) : null;
+  if (t === null) return null;
+  if (login.endpoints.kind === 'icloud') {
+    const fixed = TCP_TARGETS[service];
+    return t.hostname === fixed.hostname && t.port === fixed.port && t.secureTransport === fixed.secureTransport ? fixed : null;
+  }
+  const allowed = service === 'imap' ? t.port === 993 && t.secureTransport === 'on'
+    : (t.port === 465 && t.secureTransport === 'on') || (t.port === 587 && t.secureTransport === 'starttls');
+  return allowed && checkProviderHost(t.hostname, publicHostname) === null ? t : null;
+}
+
+/** Whether a DAV request (or redirect) of `login`'s account may go to `host`: one of the account's own hosts for that
+ *  service, checked again here; kind 'icloud': iCloud's pin as well. */
+function loginDavHost(login: PasswordOwner, service: DavService, host: string, publicHostname: string): boolean {
+  if (!isLogin(login) || !davHostAllowed(login, service, host)) return false;
+  return login.endpoints.kind === 'icloud' ? DAV_HOST_RE.test(host) : checkProviderHost(host, publicHostname) === null;
+}
+
+/** Validates a DAV URL against the pin (iCloud's, or the login's own hosts); returns the parsed URL (fragment removed) or null. */
+function validateDavUrl(raw: string, hostAllowed: (host: string) => boolean): URL | null {
   if (typeof raw !== 'string' || raw.length > 8192 || /[\u0000- \u007f]/.test(raw)) return null;
   let u: URL;
   try {
@@ -210,7 +260,7 @@ function validateDavUrl(raw: string): URL | null {
   if (u.protocol !== 'https:') return null;
   if (u.port !== '' && u.port !== '443') return null;
   if (u.username !== '' || u.password !== '') return null;
-  if (!DAV_HOST_RE.test(u.hostname)) return null;
+  if (!hostAllowed(u.hostname)) return null;
   u.hash = '';
   return u;
 }
@@ -282,10 +332,26 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
   const connectImpl: ConnectFn = impl?.connect ?? defaultConnect;
   const fetchImpl: typeof fetch = impl?.fetch ?? ((input, init) => fetch(input, init));
 
-  async function openTcp(service: TcpService, timeoutMs: number): Promise<ByteTransport> {
+  /** The Basic value per login object: read (and opened) once per egress, which lives for one request; a failed read is not
+   *  kept. */
+  const basics = new WeakMap<PasswordOwner, Promise<string | null>>();
+  function loginBasic(login: PasswordOwner): Promise<string | null> {
+    const hit = basics.get(login);
+    if (hit !== undefined) return hit;
+    // The account's own user name; only the panel's iCloud login has none, its user name being the deployment's.
+    const user = login.endpoints.user !== '' ? login.endpoints.user : cfg.dav?.user ?? null;
+    if (user === null) throw new BridgeError('disabled');
+    const read = accountBasic(env, login, user);
+    basics.set(login, read);
+    read.catch(() => { basics.delete(login); });
+    return read;
+  }
+
+  async function openTcp(service: TcpService, timeoutMs: number, login?: PasswordOwner): Promise<ByteTransport> {
     if (service !== 'imap' && service !== 'smtp') throw new BridgeError('internal');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new BridgeError('internal');
-    const target = TCP_TARGETS[service];
+    const target = login === undefined ? TCP_TARGETS[service] : loginTcpTarget(login, service, cfg.hostname);
+    if (target === null) throw new BridgeError('internal');
     const deadlineAt = Date.now() + timeoutMs;
     return withRetry(
       async () => {
@@ -325,7 +391,10 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
       throw new BridgeError('internal');
     }
     if (req.body !== undefined && typeof req.body !== 'string') throw new BridgeError('internal');
-    let url = validateDavUrl(req.url);
+    const login = req.login;
+    // The hosts of THIS request, for its URL and for every redirect: the login's own, or iCloud's pin without one.
+    const hostAllowed = (host: string): boolean => (login === undefined ? DAV_HOST_RE.test(host) : loginDavHost(login, req.service, host, cfg.hostname));
+    let url = validateDavUrl(req.url, hostAllowed);
     if (url === null) throw new BridgeError('internal');
     const headers = new Headers();
     for (const [name, value] of Object.entries(req.headers ?? {})) {
@@ -341,9 +410,16 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
       }
     }
     // 2. Only after validation: credentials and the fixed User-Agent.
-    if (cfg.dav === null) throw new BridgeError('disabled');
-    const authorization = basicAuthorization(env, cfg.dav.user, 'APPLE_APP_PASSWORD');
-    if (authorization === null) throw new BridgeError('disabled');
+    let authorization: string | null;
+    if (login === undefined) {
+      if (cfg.dav === null) throw new BridgeError('disabled');
+      authorization = basicAuthorization(env, cfg.dav.user, 'APPLE_APP_PASSWORD');
+      if (authorization === null) throw new BridgeError('disabled');
+    } else {
+      // The password of the SAME object whose hosts were just checked. Missing or unopenable: refused, never another password.
+      authorization = await loginBasic(login);
+      if (authorization === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
+    }
     headers.set('Authorization', authorization);
     headers.set('User-Agent', USER_AGENT);
 
@@ -370,7 +446,7 @@ function buildEgress(env: Env, cfg: Config, impl?: EgressImpl): Egress {
           let next: URL | null = null;
           if (location !== null) {
             try {
-              next = validateDavUrl(new URL(location, url).href);
+              next = validateDavUrl(new URL(location, url).href, hostAllowed);
             } catch {
               next = null;
             }

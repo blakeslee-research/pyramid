@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../src/core/crypto';
 import {
-  ALL_FAIL_CLOSED_VIEW, CODE_SETTINGS_VERSION, DEFAULT_SWITCHES, EMPTY_VIEW, FAIL_CLOSED, MAX_DOC_BYTES, MAX_SUMMARY, PANEL_SECRET_RE,
+  ALL_FAIL_CLOSED_VIEW, ALL_SECTION_NAMES, CODE_SETTINGS_VERSION, DEFAULT_SWITCHES, EMPTY_VIEW, FAIL_CLOSED, MAX_DOC_BYTES, MAX_SUMMARY, PANEL_SECRET_RE,
   PanelAccountZ, PanelAppZ, PanelPolicyZ, SECTION_BUDGETS, SECTION_MIN_READER, SECTION_NAMES, SETTINGS_PROBLEM_CODES, UNPRINTABLE_RE,
   canonicalJson, changeHash, emptyDoc, isMicrosoftAuthority, isPlainLabel, plainText, secretDigest, secretRefNames, secretRefOf, utf8Bytes,
 } from '../../../src/settings/doc';
@@ -19,12 +19,18 @@ describe('S3 fix pass: section budgets (S-c) and the dropped-text problem code (
     expect(by.settings!.bytes).toBe(448 * 1_024);
     expect(by.tools!.bytes).toBe(320 * 1_024);
     expect(by.providers!.bytes).toBe(96 * 1_024);
+    expect(by.providers!.sections).toEqual(['providers']);
     expect(SECTION_BUDGETS.reduce((n, g) => n + g.bytes, 0)).toBe(MAX_DOC_BYTES);
     expect(SECTION_BUDGETS.reduce((n, g) => n + g.bytes, 0)).toBe(1_024 * 1_024);
   });
   it('tool_text_dropped is a settings problem code', () => {
     expect(SETTINGS_PROBLEM_CODES).toContain('tool_text_dropped');
     expect(SETTINGS_PROBLEM_CODES).toContain('preset_dropped');
+  });
+  it('S5a: the providers section has its problem codes, and one for a secret that cannot be sealed', () => {
+    for (const c of ['provider_invalid', 'provider_unknown', 'provider_duplicate', 'provider_account_dropped', 'provider_password_required',
+      'provider_password_invalid', 'sealing_key_missing']) expect(SETTINGS_PROBLEM_CODES).toContain(c);
+    expect(new Set(SETTINGS_PROBLEM_CODES).size).toBe(SETTINGS_PROBLEM_CODES.length);
   });
 });
 
@@ -161,6 +167,9 @@ describe('defaults', () => {
       dailyCaps: { send: 0, drafts: 0, 'mail-updates': 0, 'mail-trash': 0, 'calendar-writes': 0, 'contact-writes': 0, deletes: 0 } });
     // F1: a mail filter that cannot be applied (it replaces S3's marker `mailFilterPresent`); no section is no filter.
     expect(FAIL_CLOSED.mailFilter).toEqual({ state: 'unreadable', cause: 'section' });
+    // S5a: no provider account, and iCloud uses the Worker secret.
+    expect(FAIL_CLOSED.providers).toEqual({ accounts: [], icloudPassword: false, failClosed: true });
+    expect(EMPTY_VIEW.providers).toBeNull();
     expect(ALL_FAIL_CLOSED_VIEW).toEqual(FAIL_CLOSED);
     expect(EMPTY_VIEW.mailFilter).toBeNull();
     expect('mailFilterPresent' in EMPTY_VIEW).toBe(false);
@@ -169,6 +178,7 @@ describe('defaults', () => {
 
   it('S2 writes and reads version 1 of the four sections', () => {
     expect(SECTION_NAMES).toEqual(['apps', 'accounts', 'icloud', 'policy']);
+    expect(ALL_SECTION_NAMES).toEqual(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web', 'providers']);
     expect(SECTION_MIN_READER).toEqual({ apps: 1, accounts: 1, icloud: 1, policy: 1 });
     expect(CODE_SETTINGS_VERSION).toBe(1);
     expect(emptyDoc()).toEqual({ v: 1, sections: {} });

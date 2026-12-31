@@ -782,6 +782,71 @@ When done, keep the tool, or click **Remove** (no passkey). The key of a removed
 
 ---
 
+## 16. Accounts at other providers (S5a)
+
+About twenty minutes, after the S5a deploy ([DEPLOY.md section 33](DEPLOY.md#33-updating-a-live-deployment-s5a-accounts-at-other-providers)), with `pnpm exec wrangler tail` open. Use an account of your own at a provider you already have (never a work account, and none created for this). No real provider has been contacted by the build or its tests, so what follows is what is **expected**.
+
+- [ ] **16.1 One real iCloud email** (do this first)
+  - **Do:** ask Claude to send a short email to your own address (it must be on your send allowlist).
+  - **Expected:** reported as sent; it arrives; a copy is in Sent.
+  - **If it fails:** if sending worked before the deploy, roll back and report it (DEPLOY.md section 33). If it already failed before the deploy and still fails, report the `code` and `reason` from the log.
+  - Observed: ______________________________
+
+- [ ] **16.2 Add your provider account**
+  - **Do:** **Accounts**, **Add an account at another provider**, pick your provider (or **Other**), type a name, your address and an app password, tick **Mail** and, if the provider has them, **Calendar** and **Contacts**. **Review the new account**.
+  - **Expected:** the check page lists every server and port under "The password you type will be sent to these servers, and to no other:", says what Claude may do, and says which mail filter applies or "No mail filter applies to this account: Claude will see all the mail it may read there. …". It asks for your passkey. Type the password once more and confirm.
+  - Observed: ______________________________
+
+- [ ] **16.3 Check the connection**
+  - **Do:** on the account's page press **Check the connection**.
+  - **Expected:** "Signed in" for incoming mail and outgoing mail; the folders with the role each plays (inbox, sent, drafts, trash, junk, archive); calendars and address books if you ticked them. If a role is missing, choose a folder for it (passkey). In `wrangler tail`: an `owner_action` line with `"decision":"provider-check"`. No email arrives anywhere and nothing changes at the provider.
+  - **If it fails:** read the sentence on the page; correct the server, user name or password and check again. Do not press the button many times with a wrong password.
+  - Observed: ______________________________
+
+- [ ] **16.4 Claude reads it** (new conversation)
+  - **Do:** ask Claude which accounts it has, then to search the new account for a recent message and open it.
+  - **Expected:** the account is listed beside the others with its name and address; Claude does not know its server names; the message is read.
+  - **If it fails:** wait a few minutes and try a new conversation; then check the account is **On**.
+  - Observed: ______________________________
+
+- [ ] **16.5 The mail filter applies to it**
+  - **Do:** on **Mail filter**, add a block rule for a sender who has written to it, in the settings for all accounts. (The account follows those until you give it settings of its own with **Give this account its own settings**; from then on only its own rules apply to it.) Save (no passkey is needed to hide more). Ask Claude to search for that sender in this account.
+  - **Expected:** no result, as if the message did not exist. Remove the rule afterwards (passkey).
+  - **If it fails:** Claude shows the message: switch the account off and report it.
+  - Observed: ______________________________
+
+- [ ] **16.6 A send becomes a draft until you list the recipient**
+  - **Do:** ask Claude to send a short email **from this account** to an address of yours that is **not** on your send allowlist.
+  - **Expected:** a draft in the account's Drafts folder, not a sent message. Then add the address to the send allowlist on **Policy** (passkey; an account’s own send list only narrows that one, and an `OUTBOUND_ALLOWLIST` in the file must allow the address too), ask again, and it is sent; check Sent (if you see two copies, tick **The server itself saves a copy of sent mail** under **More**).
+  - **If it fails:** it is sent to an address that is not listed: stop and report.
+  - Observed: ______________________________
+
+- [ ] **16.7 Switching off needs no passkey, switching on does**
+  - **Do:** click **Switch off**, then **Save this change**. In a new conversation ask for the account. Then **Switch on**.
+  - **Expected:** switching off says no passkey is needed, and the account is gone for Claude; switching on asks for your passkey and the account comes back.
+  - Observed: ______________________________
+
+- [ ] **16.8 Set iCloud's password on the panel, then take it back**
+  - **Do:** make a new app-specific password at `account.apple.com` (do **not** revoke the old one). Open the iCloud card (**Change what Claude may do here**), type it under **App-specific password**, **Review the new password**, type it again and confirm with your passkey. Ask Claude to search your iCloud mail. Then click **Use the deployment’s password again** (passkey) and search once more.
+  - **Expected:** first "In use now: the password stored on this panel."; iCloud mail reads; after taking it back "In use now: the deployment’s secret APPLE_APP_PASSWORD (set from the command line)." and it reads again. Never type your Apple Account password.
+  - **If it fails:** take the panel's password back and report the error.
+  - Observed: ______________________________
+
+- [ ] **16.9 A Gmail address is refused**
+  - **Do:** **Add an account at another provider**, **Other**, type `imap.gmail.com` and `smtp.gmail.com` as the servers and any password, and press **Review the new account**.
+  - **Expected:** nothing is saved: the form comes back with "Incoming mail server: This service is reached in its own way: add a Google or Microsoft account under “Add an account” instead." No connection is made.
+  - **If it fails:** the form is accepted: cancel on the check page and report it.
+  - Observed: ______________________________
+
+- [ ] **16.10 Optional: Cloudflare refuses a private address**
+  - **Do:** as 15.9, but add an account with **Other** whose incoming server is a name in your own domain that points at a private address, with a made-up password, save it and press **Check the connection**. Remove the account and the record afterwards.
+  - **Expected:** "The server could not be reached, …" or "The server did not answer in time." Never an answer from a private machine. This is Cloudflare's protection, not Pyramid's code.
+  - Observed: ______________________________
+
+When done, keep the account or click **Remove this account** (no passkey) and then the clean-up button, which deletes its stored password.
+
+---
+
 ## Index of unverified items
 
 | Item | What it is | Where it is checked | Fallback if it fails |
@@ -814,5 +879,6 @@ When done, keep the tool, or click **Remove** (no passkey). The key of a removed
 | U-26 | Provider throttling | 10.5, 10.7 | `rate_limited`; retry later |
 | U-27 | Microsoft behaviour the documentation does not state for personal (Outlook.com) mailboxes: the `archive` folder, message ids after a move, the Sent copy's timing | 10.6, 10.7 | choose Trash for removed mail; record |
 | U-28 | A real send through each provider: the Bcc delivered and hidden, the Sent copy filed, a Gmail reply joining its thread, a reply to Outlook joining its conversation | 10.7 | record; switch the account's Send off if it misbehaves |
+| U-29 | Cloudflare's connections and certificate checks to a real mail server; iCloud accepting the changed encryption step; a real provider's folders, sent copy, calendar and contacts discovery | 16.1–16.4, 16.8 | record; switch the account off, or roll back for iCloud |
 
-**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.
+**When you are done:** keep this file with your observed results. Any failed gate or security check (2.3, 2.6, 3.5, 3.7, 4.10, 4.14, 5.4, 5.5, 6.3, 6.4, 8.2, 8.3, 10.4, 10.7, 10.8, 10.11, 14.3, 14.6, 16.5, 16.6, 16.9) is a stop-and-report condition. Fix the cause, or switch off the affected capability family, before relying on the bridge.

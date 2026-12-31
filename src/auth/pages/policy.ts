@@ -82,9 +82,10 @@ ${ceilingPart('allowlist-ceiling', v.ceilings?.recipients, v.allowlist, RECIPIEN
 <h3>Accounts with their own rules</h3>
 ${accountListsPart(v)}
 <h2>Daily limits</h2>
-<p>How much Claude may do per day, counted per UTC day across all accounts.</p>
+<p>How much Claude may do per day, counted per UTC day across all accounts. A limit here is one total for all of them together; an account can also have its own limit on its page.</p>
 ${capsPart(v)}
 <h2>Shared calendars Claude may change</h2>
+<p class="muted">This list is for your iCloud account’s calendars. An account at another provider has its own list on its page.</p>
 ${calendarsPart(v, v.sharedCalendars)}
 ${ceilingPart('calendars-ceiling', v.ceilings?.calendars, v.sharedCalendars, CALENDARS_CEILING_TEXT, CALENDARS_CEILING_EMPTY_TEXT)}`;
   return ownerShell('policy', 'Policy', 'The rules for every account: who Claude may email, how much it may do per day, and which shared calendars it may change.', v, nonce, body);

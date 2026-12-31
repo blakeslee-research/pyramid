@@ -13,6 +13,10 @@
 //   ('failed' only for a genuine credential rejection, 'ok' on success) → work → LOGOUT → close; the lease is released
 //   in `finally`, whatever happened. A read session that fails with upstream_unavailable after login gets one more
 //   session (500 ms later, deadline permitting); write sessions are never retried.
+// S5a: `account` may be an account at another provider (or `icloud` with its password stored on the panel). Its `login` object is
+// then the ONLY source of the host (handed to the egress) and of the password (openLogin, read once per session and before the
+// breaker is asked, because the breaker knows a password by its fingerprint); a password that is missing or cannot be opened
+// answers disabled{account_password_missing} before anything is contacted, never another password. Without `login`: as before.
 // Keys come from src/gateway/account-state.ts (storageKeyFor): for `icloud` they are today's bare keys (`imap`,
 // `imap-logins`, `mail:folders`), so the Durable Object sees today's calls with checkCircuit/noteAppleAuth replaced by
 // checkCircuitFor/noteAuthFor('icloud', …) at the same points.
@@ -35,7 +39,8 @@ import { randomToken } from '../../core/crypto';
 import { BridgeError } from '../../core/errors';
 import { freeze } from '../../core/intrinsics';
 import { LIMITS } from '../../core/limits';
-import { loginPassword, secretFingerprint, secretPresent } from '../../core/secrets';
+import { endpointsHash } from '../../core/provider-endpoints';
+import { accountLogin, loginPassword, secretFingerprint, secretPresent } from '../../core/secrets';
 import type { LeaseResult, QuotaResult } from '../../core/state';
 import type { ByteTransport } from '../../core/transport';
 import { IMAP_DEFAULTS, ImapClient, isImapAuthFailure } from '../../protocols/imap/client';
@@ -43,7 +48,7 @@ import {
   decodeFolderCache, encodeFolderCache, requireRole, resolveFolder, resolveRoles, type FolderEntry, type FolderRoles,
 } from '../../protocols/imap/folders';
 import {
-  acquireLeaseFor, cacheDeleteFor, cacheGetFor, cachePutFor, consumeLoginFor, isStateMethodMissing, noteAuthOutcome,
+  acquireLeaseFor, cacheDeleteFor, cacheGetFor, cachePutFor, consumeLoginFor, isStateMethodMissing, LEGACY_ACCOUNT, noteAuthOutcome,
   releaseLeaseFor, requireCircuitClosed, stateFailure, type AccountStateContext, type LeaseService,
 } from '../account-state';
 import type { SessionAccount } from '../accounts';
@@ -178,15 +183,39 @@ export async function acquireLease(deps: AppDeps, sctx: ServiceContext, account:
 
 /**
  * The account's secret must be set before anything is contacted (missing account or secret → disabled, as today's
- * credential lookup answered at this point). Only presence is read here; the value is read at login.
+ * credential lookup answered at this point). Only presence is read here; the value is read at login. S5a: an account with a
+ * `login` keeps its password sealed in the Durable Object: openLogin reads it, and refuses when it is not there.
  */
 export function requireAccountSecret(deps: AppDeps, account: SessionAccount | null): SessionAccount {
-  if (account === null || !secretPresent(deps.env, account.secret)) throw new BridgeError('disabled');
+  if (account === null) throw new BridgeError('disabled');
+  if ((account.login ?? null) !== null) return account;
+  if (account.secret === null || !secretPresent(deps.env, account.secret)) throw new BridgeError('disabled');
   return account;
 }
 
-/** The password for a login the core runs (IMAP LOGIN, SMTP AUTH), read from the broker at login. Missing → disabled. */
+/** What one login needs: the password's fingerprint for the breaker, and the password itself, asked for at the login step. */
+export interface OpenedLogin { readonly fingerprint: string; password(): string }
+
+/**
+ * The credential of `account` for ONE session or submission. With a `login` object (S5a) the sealed password and its
+ * fingerprint are read together, for exactly that object; missing or unopenable → disabled{account_password_missing}. Else the
+ * Worker secret: its fingerprint now, its value when the login asks (loginSecret).
+ */
+export async function openLogin(deps: AppDeps, account: SessionAccount): Promise<OpenedLogin> {
+  const login = account.login ?? null;
+  if (login === null) {
+    if (account.secret === null) throw new BridgeError('disabled');
+    return { fingerprint: await secretFingerprint(deps.env, account.secret), password: () => loginSecret(deps, account) };
+  }
+  const opened = await accountLogin(deps.env, login);
+  if (opened === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
+  return { fingerprint: opened.fingerprint, password: () => opened.password };
+}
+
+/** The Worker secret for a login the core runs (IMAP LOGIN, SMTP AUTH), read from the broker at login. Missing, or an account
+ *  whose password is not a Worker secret (S5a) → disabled. */
 export function loginSecret(deps: AppDeps, account: SessionAccount): string {
+  if (account.secret === null || (account.login ?? null) !== null) throw new BridgeError('disabled');
   const password = loginPassword(deps.env, account.secret);
   if (password === null) throw new BridgeError('disabled');
   return password;
@@ -219,9 +248,22 @@ async function consumeLogin(deps: AppDeps, sctx: ServiceContext, account: Sessio
 // ---------------------------------------------------------------------------------------------
 // Folder cache (`mail:folders` of the account): LIST entries only; roles are always re-derived with the overrides.
 
+/**
+ * S5a: a provider account's list is stored behind the name of its sealed password, which hashes every server and user name:
+ * a list read before one of those changed, or under an earlier account of this id, is another server's and is a miss (its
+ * flags decide what a folder rule hides). '' for iCloud.
+ */
+async function folderCacheMark(account: SessionAccount): Promise<string> {
+  const login = account.login ?? null;
+  if (login === null || account.id === LEGACY_ACCOUNT) return '';
+  return `acct:${account.id}:${(await endpointsHash(login.endpoints)).slice(0, 12)}\n`;
+}
+
 async function readFolderCache(deps: AppDeps, sctx: ServiceContext, account: SessionAccount): Promise<FolderEntry[] | null> {
   try {
-    return decodeFolderCache(await cacheGetFor(deps.state, account.id, FOLDER_CACHE_KEY));
+    const stored = await cacheGetFor(deps.state, account.id, FOLDER_CACHE_KEY);
+    const mark = await folderCacheMark(account);
+    return decodeFolderCache(typeof stored === 'string' && stored.startsWith(mark) ? stored.slice(mark.length) : null);
   } catch (e) {
     if (isStateMethodMissing(e)) throw e;
     sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'imap', reason: 'folder_cache_read_failed', errName: errName(e) });
@@ -233,7 +275,7 @@ async function writeFolderCache(deps: AppDeps, sctx: ServiceContext, account: Se
   const value = encodeFolderCache(entries);
   if (value === null) return;
   try {
-    await cachePutFor(deps.state, account.id, FOLDER_CACHE_KEY, value, FOLDER_CACHE_TTL_SEC);
+    await cachePutFor(deps.state, account.id, FOLDER_CACHE_KEY, (await folderCacheMark(account)) + value, FOLDER_CACHE_TTL_SEC);
   } catch (e) {
     if (isStateMethodMissing(e)) throw e;
     sctx.log.warn('upstream', { cid: sctx.correlationId, upstream: 'imap', reason: 'folder_cache_write_failed', errName: errName(e) });
@@ -332,6 +374,8 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
   life: Lifetime): ImapSession<ImapReadSession | ImapWriteSession> {
   let view: FolderView | null = null;
   const overrides = account.overrides;
+  const rolesOf = (entries: readonly FolderEntry[]): FolderRoles =>
+    (account.wideFolderNames === true ? resolveRoles(entries, overrides, { wideNames: true }) : resolveRoles(entries, overrides));
 
   const folders = async (o: { fresh?: boolean } = {}): Promise<FolderView> => {
     if (life.closed) throw sessionClosed();
@@ -339,13 +383,13 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
     if (o.fresh !== true) {
       const cached = await readFolderCache(deps, sctx, account);
       if (cached !== null) {
-        view = frozenView(cached, resolveRoles(cached, overrides), true);
+        view = frozenView(cached, rolesOf(cached), true);
         return view;
       }
     }
     const entries = await client.list();
     await writeFolderCache(deps, sctx, account, entries);
-    view = frozenView(entries, resolveRoles(entries, overrides), false);
+    view = frozenView(entries, rolesOf(entries), false);
     return view;
   };
 
@@ -397,9 +441,12 @@ function makeSession(client: ImapClient, kind: ImapSessionKind, deps: AppDeps, s
  * left silent) before its greeting carried no command, so one more connection is tried when the budget allows; nothing
  * else is retried here (the egress already retried failures before the transport opened).
  */
-async function connectImap(deps: AppDeps, sctx: ServiceContext, kind: ImapSessionKind): Promise<ImapClient> {
+async function connectImap(deps: AppDeps, sctx: ServiceContext, kind: ImapSessionKind, account: SessionAccount): Promise<ImapClient> {
+  const login = account.login ?? null;
   for (let attempt = 0; ; attempt++) {
-    const transport: ByteTransport = await deps.egress.openTcp('imap', connectTimeoutMs(sctx));
+    const transport: ByteTransport = login === null
+      ? await deps.egress.openTcp('imap', connectTimeoutMs(sctx))
+      : await deps.egress.openTcp('imap', connectTimeoutMs(sctx), login);
     let client: ImapClient;
     try {
       client = new ImapClient(transport, { ...IMAP_DEFAULTS, kind, log: sctx.log, deadlineAt: sctx.deadlineAt, signal: sctx.signal });
@@ -425,7 +472,8 @@ async function runImapSession<T>(deps: AppDeps, sctx: ServiceContext, maybeAccou
   work: (s: ImapSession<ImapReadSession | ImapWriteSession>) => Promise<T>, progress: { loggedIn: boolean }): Promise<T> {
   checkDeadline(sctx);
   const account = requireAccountSecret(deps, maybeAccount);
-  const fp = await secretFingerprint(deps.env, account.secret);
+  const opened = await openLogin(deps, account);
+  const fp = opened.fingerprint;
   const c = accountContext(deps, sctx, account);
   await requireCircuitClosed(c, 'imap', fp);
   await consumeLogin(deps, sctx, account);
@@ -433,9 +481,9 @@ async function runImapSession<T>(deps: AppDeps, sctx: ServiceContext, maybeAccou
   let client: ImapClient | null = null;
   const life: Lifetime = { closed: false };
   try {
-    client = await connectImap(deps, sctx, kind);
+    client = await connectImap(deps, sctx, kind, account);
     try {
-      await client.login(account.imapUser, loginSecret(deps, account));
+      await client.login(account.imapUser, opened.password());
     } catch (e) {
       // Only a refusal of the credentials themselves counts against the breaker (not throttling or outages).
       if (isImapAuthFailure(e)) await noteAuthOutcome(c, 'imap', 'failed', fp);

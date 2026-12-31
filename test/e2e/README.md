@@ -6,11 +6,15 @@ refused, and a startup crash caused by generating random numbers at module load)
 
 | Command | What runs | Time |
 |---|---|---|
-| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-unsubscribe,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`); `linked.test.ts` drives the scripted Google and Microsoft servers in `test/e2e/providers/` | ~30 s |
+| `pnpm run test:e2e` | `test/e2e/{mcp,linked,mail-filter,mail-unsubscribe,web-tools,provider-accounts,canary}.test.ts` in workerd (vitest workers pool, `vitest.e2e.config.ts`); `linked.test.ts` drives the scripted Google and Microsoft servers in `test/e2e/providers/` | ~1 min |
 | `pnpm run test:boot` | `test/e2e/boot-smoke.sh`: a real `wrangler dev --local` boot, checked with `curl` | ~10 s |
 | `pnpm run test:rehearsal` | `test/e2e/rollback-rehearsal.sh`: the previous deploy step and this tree on one persisted store, old, new, old, new (see its header for what it covers) | ~2 min |
 
 Invoke scripts with `pnpm run …`; `pnpm deploy` is a built-in pnpm command, not the `deploy` script.
+
+`vitest.e2e.config.ts`, like the unit configuration, drops the source maps of dependencies (`dropDependencySourcemaps()`,
+`test/tools/drop-dependency-sourcemaps.ts`). The pool sends a test file's modules to workerd in one message with a limit of
+32 MiB; with the larger Worker, three end-to-end files went over it when the files ran together.
 
 ## What is real and what is replaced
 
@@ -120,6 +124,16 @@ credentials on Google's revoke, a protected destination, a body outside the clos
 its validator (identical duplicate headers collapse; different ones give no field), link markers, body cuts and the
 published `mail_get` description. Every message id it passes is read from one `mail_search` first.
 
+## `provider-accounts.test.ts`: accounts at other providers (S5a)
+
+The real Worker entry, owner panel (with the passkey), settings store, sealed passwords, generic connectors, sessions and
+egress; the provider's IMAP, SMTP and DAV servers are fakes (`test/fakes/fake-providers.ts`; its DAV paths are not
+iCloud's shapes). An account is added on the panel, checked, listed in a new session and used for mail, calendar and
+contacts. Three facts it pins: an account's own send list only narrows the global one, and `OUTBOUND_ALLOWLIST` limits
+both; a switched-off account answers `invalid_input` / `unknown_account` to the tools, not `disabled`; an account follows
+the mail filter settings for all accounts until it is given its own entry, and only then takes its own rules. The last
+test sets iCloud's password on the panel and takes it back.
+
 ## `canary.test.ts`: the whole-run leak canary (SEC-31, SEC-33)
 
 One long run covers successes, refusals, upstream failures, malformed input carrying the secret, and errors whose
@@ -187,17 +201,27 @@ remains the backstop for blocks it cannot classify, IIFEs and class static initi
 
 ## `rollback-rehearsal.sh`: the one-step rollback
 
-Runs the previous deploy step (default `6ed6358`, S1a) and this tree (S2) on ONE persisted store: S1a, S2, S1a, S2. S2
-changes no schema (both are v6), so the rehearsal checks what S2 does with S1a's store and what the rollback leaves. It
-checks the schema, the control row and the lockout at every step. After S2 opens the S1a store it asserts that nothing a
-client sees changed (the same `tools/list`, an `accounts_list` with only iCloud), then, while no Worker runs, seeds what
-the panel would have written (one settings revision holding a Microsoft app and an account, the app's sealed client
-secret and the account's stored sign-in, plus the owner's removed-mail choice) and checks that S2 lists the panel
-account. Under S1a (the one-step rollback) the account is gone from Claude and the three seeded rows are intact and
-byte-identical; under S2 again it returns. It cannot drive `/owner` or sign in (the owner's passkey is needed, and no
-provider exists here), so it drives each tree's own MCP handler from a Worker entry generated in the throwaway directory;
-its header lists what is not covered (a call that reaches a provider, the sealed values, the panel's pages), which
-`linked.test.ts` and the browser check cover. It leaves no worktree, branch or directory behind.
+Pairs the previous deploy step (default `ecf4664`, S4) with this tree (S5a) on ONE persisted store. S5a changes no schema
+(both are v6). `REHEARSAL_STACKED=40dfa6b pnpm run test:rehearsal` runs the same steps with F1 in S4's place, for a deploy
+of S5a straight onto F1; `pnpm run deploy:checked` runs only the S4 pairing. The six steps:
+
+1. The previous version stores its own data (S4: two web tools, a sealed key, a mail filter; F1: the filter).
+2. S5a opens that store: tools, instructions, account list, mail read, revision, secrets and schema are identical.
+3. S5a stores a provider account, the panel's iCloud password, a shared drafts limit (charged) and a filter entry; the
+   fake servers accept only the right password.
+4. Rollback: tools, instructions, accounts and filtered mail match the baseline, the provider account is refused, iCloud
+   uses the deployment secret, the panel pages load, sealed values and counters are unchanged.
+5. The old version edits a setting: the `providers` section stays byte-identical, undoing that edit counts as widening,
+   "forget unused secrets" deletes nothing.
+6. S5a again: the account and both passwords work and the counters continue.
+
+It ends with `rehearsal: OK — S4 -> S5a -> S4 -> S5a on one persisted store (ecf4664 -> <tree>)` or, stacked,
+`rehearsal: OK — the older build 40dfa6b -> S5a -> the older build 40dfa6b -> S5a on one persisted store (40dfa6b -> <tree>)`.
+
+It cannot drive `/owner` through its forms or sign in (the owner's passkey is needed), and no real upstream may be called,
+so it drives each tree's own MCP handler from a Worker entry generated in the throwaway directory, with a scripted IMAP
+server; its header lists what is not covered, which the end-to-end tests and the browser check cover. It leaves no
+worktree, branch or directory behind.
 
 ## What these tests do not cover
 

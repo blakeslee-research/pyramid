@@ -217,11 +217,12 @@ export function providerName(p: string | null): string {
 
 /**
  * Shown on the Provider apps, Accounts and Add account pages while the deployment secret LINKED_TOKEN_KEY is missing or too
- * weak: without it no client secret, no sign-in and no web tool key can be stored (the web tool pages show it too).
+ * weak: without it no client secret, no sign-in, no account password and no web tool key can be stored (the web tool pages,
+ * the pages of accounts at other providers and the iCloud page show it too).
  * `wrangler secret put` makes the new value live by itself (it deploys a new version of the Worker), so nothing else has to
  * be deployed.
  */
-export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
+export const TOKEN_KEY_MISSING_TEXT = 'Pyramid cannot store app secrets, sign-ins, account passwords or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Create a long random value (for example with “openssl rand -base64 36”) and save it with “wrangler secret put LINKED_TOKEN_KEY” in your terminal. It takes effect within moments and nothing else has to be deployed. Then try again.';
 
 /** The banner for TOKEN_KEY_MISSING_TEXT, or '' when the key is fine (or the page was not told). */
 export function tokenKeyBanner(missing: boolean | undefined): string {

@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import * as load from '../../../src/config/load';
 import {
-  WEB_DENIED_HEADERS, WEB_DENIED_HEADER_PREFIXES, WEB_DENIED_HOSTS, checkOwnerHost, checkOwnerUrl, checkStoredWebHost, checkWebHost,
+  WEB_DENIED_HEADERS, WEB_DENIED_HEADER_PREFIXES, WEB_DENIED_HOSTS, checkOwnerHost, checkOwnerUrl, checkProviderHost, checkProviderRoot, checkStoredWebHost, checkWebHost,
   webHeaderNameProblem,
 } from '../../../src/core/owner-host';
 
@@ -101,5 +101,70 @@ describe('webHeaderNameProblem (R6)', () => {
       expect(webHeaderNameProblem(n), JSON.stringify(n)).toBe('header_invalid');
     }
     expect(webHeaderNameProblem('x'.repeat(64))).toBeNull();
+  });
+});
+
+describe('checkProviderHost (S5a: the servers of an account at another provider)', () => {
+  it('ordinary mail and DAV hosts pass', () => {
+    for (const h of ['mail.example.org', 'imap.example.com', 'dav.example.net', 'a.b.c.example.org', 'imap-mail.example.com']) expect(checkProviderHost(h, OWN), h).toBeNull();
+    // Only the API, sign-in and mail hosts of Google and Microsoft are refused: a name that only ends alike is not one.
+    for (const h of ['imap.notgmail.com', 'example.googleapis.com', 'smtp.example-outlook.com', 'imap.gmail.com.example.org',
+      'mail.office365.example.com']) expect(checkProviderHost(h, OWN), h).toBeNull();
+  });
+
+  it('Google\'s and Microsoft\'s mail servers are refused (IMAP and SMTP): one message can sit in several folders there', () => {
+    for (const h of ['gmail.com', 'imap.gmail.com', 'smtp.gmail.com', 'googlemail.com', 'imap.googlemail.com', 'smtp.googlemail.com',
+      'outlook.com', 'imap-mail.outlook.com', 'smtp-mail.outlook.com', 'office365.com', 'outlook.office365.com', 'smtp.office365.com']) {
+      expect(checkProviderHost(h, OWN), h).toBe('host_denied');
+    }
+    // The web tools' list is its own and unchanged.
+    for (const h of ['imap.gmail.com', 'smtp.office365.com', 'imap-mail.outlook.com']) expect(checkWebHost(h, OWN), h).toBeNull();
+  });
+
+  it('no IP literal in any spelling, no port, user name, scheme or path, no single label', () => {
+    for (const h of ['127.0.0.1', '127.1', '0x7f.0x1', '017700000001', '2130706433', '10.0.0.0x1', '[::1]', '::1', 'mail.example.org:993', 'me@mail.example.org',
+      'https://mail.example.org', 'mail.example.org/', 'mail.example.org.', 'Mail.Example.org', ' mail.example.org', 'mail', '', 'm\u{e4}il.example.org',
+      'xn--mil-qla.example.org', 'mail.xn--p1ai', 7, null, undefined, {}]) {
+      expect(checkProviderHost(h, OWN), JSON.stringify(h)).toBe('host_invalid');
+    }
+  });
+
+  it('not the gateway itself, not a local name', () => {
+    for (const h of [OWN, `imap.${OWN}`, 'localhost', 'mail.localhost', 'nas.local', 'mail.internal', '1.0.0.127.in-addr.arpa', 'x.workers.dev']) {
+      expect(checkProviderHost(h, OWN), h).toBe('host_forbidden');
+    }
+    expect(checkProviderHost(OWN, '')).toBeNull();   // the read-time validation knows no own name
+  });
+
+  it('Apple\'s hosts are the iCloud choice\'s; the rest of the web tools\' list is denied, but for Cloudflare', () => {
+    for (const h of ['imap.mail.me.com', 'mail.me.com', 'caldav.icloud.com', 'icloud.com', 'icloud.com.cn', 'appleid.apple.com']) expect(checkProviderHost(h, OWN), h).toBe('host_is_icloud');
+    for (const d of WEB_DENIED_HOSTS) {
+      const want = d === 'cloudflare.com' ? null : /(^|\.)(me\.com|icloud\.com|icloud\.com\.cn|apple\.com)$/.test(d) ? 'host_is_icloud' : 'host_denied';
+      expect(checkProviderHost(d, OWN), d).toBe(want);
+      expect(checkProviderHost(`x.${d}`, OWN), d).toBe(want);
+    }
+  });
+});
+
+describe('checkProviderRoot (S5a: the address of a DAV service)', () => {
+  it('https, a good host and a clean path', () => {
+    for (const u of ['https://dav.example.net/', 'https://dav.example.net/remote.php/dav', 'https://dav.example.net/a%20b/~me/', 'https://dav.example.net/user@example.org/']) {
+      expect(checkProviderRoot(u, OWN), u).toBeNull();
+    }
+  });
+
+  it('anything else is host_invalid', () => {
+    for (const u of ['http://dav.example.net/', 'https://dav.example.net', 'dav.example.net', 'https://dav.example.net:443/', 'https://dav.example.net:8443/', 'https://me@dav.example.net/',
+      'https://me:pw@dav.example.net/', 'https://dav.example.net/?x=1', 'https://dav.example.net/#x', 'https://dav.example.net/a/../b', 'https://dav.example.net/./a',
+      'https://dav.example.net/%2e%2e/b', 'https://dav.example.net//a', 'https://dav.example.net/a%2Fb', 'https://dav.example.net/a%5cb', 'https://dav.example.net/a\\b',
+      'https://dav.example.net/a%00', 'https://dav.example.net/a b', 'https://dav.example.net/\u{e4}', 'https://10.0.0.1/', 'https://[::1]/', 'HTTPS://dav.example.net/', '', null, 5]) {
+      expect(checkProviderRoot(u, OWN), JSON.stringify(u)).toBe('host_invalid');
+    }
+  });
+
+  it('the host rule\'s own answers come through', () => {
+    expect(checkProviderRoot(`https://${OWN}/dav/`, OWN)).toBe('host_forbidden');
+    expect(checkProviderRoot('https://caldav.icloud.com/', OWN)).toBe('host_is_icloud');
+    expect(checkProviderRoot('https://www.googleapis.com/caldav/', OWN)).toBe('host_denied');
   });
 });

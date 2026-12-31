@@ -15,6 +15,7 @@ import { setupTokenStrength, type SetupTokenStrength } from './config';
 import { b64urlDecode, b64urlEncode, sha256Hex } from './crypto';
 import type { Env } from './env';
 import { BridgeError } from './errors';
+import { ICLOUD_PANEL_LOGIN, endpointsHash, endpointsText, type PasswordOwner } from './provider-endpoints';
 import { getState, stateCall } from './state';
 
 /** Every secret the Worker reads by a fixed name. (S2: the OAuth client secrets moved to the panel; see the end.) */
@@ -284,4 +285,122 @@ export async function webToolKey(env: Env, o: WebKeyOwner): Promise<string | nul
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Account passwords (S5a): the one password of an account at another provider, and the deployment's own iCloud password when
+// the owner sets it on the panel (ICLOUD_PANEL_LOGIN). Entered on the owner panel and stored only sealed, in the same
+// `secrets` table under `acct:<account>:<first 12 hex of endpointsHash>`. Same key and form as a panel secret; the additional
+// data `acct1:<account>:<all 64 hex of endpointsHash>` binds it to its account AND to every host, port and user name of it: a
+// changed server cannot open it, and it cannot be used for another account. Who may call what:
+//   - sealAccountPassword: only src/settings/store.ts (the panel's apply);
+//   - accountLogin: only src/gateway/sessions/ (IMAP and SMTP), for the login step on the connection the egress opened for the
+//     SAME PasswordOwner;
+//   - accountBasic: only src/core/egress.ts, which attaches the value after everything else validated.
+
+/** An account password: 4..256 characters, no control, format or line-separator character and no lone surrogate; no space at
+ *  the beginning or the end (spaces inside and non-ASCII characters are allowed). */
+export const ACCOUNT_PASSWORD_RE = /^(?!\s)(?!.*\s$)[^\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]{4,256}$/u;
+
+/** AccountIdZ's grammar (src/config/schema.ts); 'icloud' only for ICLOUD_PANEL_LOGIN. */
+const PASSWORD_ACCOUNT_RE = /^[a-z][a-z0-9-]{1,30}$/;
+
+/** The hash `o`'s password is bound to. A malformed owner is a bare internal: an id outside the grammar, no user name (but
+ *  for ICLOUD_PANEL_LOGIN), no service at all, or the id 'icloud' with anything but ICLOUD_PANEL_LOGIN's servers. */
+async function ownerHash(o: PasswordOwner): Promise<string> {
+  const e = o !== null && typeof o === 'object' ? o.endpoints : null;
+  if (e === null || typeof e !== 'object' || typeof o.account !== 'string' || !PASSWORD_ACCOUNT_RE.test(o.account)
+    || (e.kind !== 'standard' && e.kind !== 'icloud') || typeof e.user !== 'string') {
+    throw new BridgeError('internal');
+  }
+  const own = o.account === ICLOUD_PANEL_LOGIN.account;
+  if (own ? endpointsText(e) !== endpointsText(ICLOUD_PANEL_LOGIN.endpoints)
+    : e.user === '' || (e.mail === null && e.calendar === null && e.contacts === null)) {
+    throw new BridgeError('internal');
+  }
+  return endpointsHash(e);
+}
+
+/** The secret name of an account's password: `acct:<account>:<first 12 hex of endpointsHash>`. A malformed owner is a bare
+ *  internal. */
+export async function accountPasswordRefOf(o: PasswordOwner): Promise<`acct:${string}:${string}`> {
+  const hash = await ownerHash(o);
+  return `acct:${o.account}:${hash.slice(0, 12)}`;
+}
+
+/** Seals an account's password for `o`. A bare internal (no value) when the password fails ACCOUNT_PASSWORD_RE, the owner is
+ *  malformed or LINKED_TOKEN_KEY is unusable. */
+export async function sealAccountPassword(env: Env, plain: string, o: PasswordOwner): Promise<string> {
+  const hash = await ownerHash(o);
+  const aad = `acct1:${o.account}:${hash}`;
+  if (typeof plain !== 'string' || !ACCOUNT_PASSWORD_RE.test(plain)) throw new BridgeError('internal');
+  const key = await appSecretKey(env);
+  if (key === null) throw new BridgeError('internal');
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: freshBytes(encoder.encode(aad)) }, key, freshBytes(encoder.encode(plain)));
+  return `s1.${b64urlEncode(iv)}.${b64urlEncode(new Uint8Array(ct))}`;
+}
+
+/** What an IMAP or SMTP login needs, read together so both describe the same password. */
+export interface AccountLogin {
+  readonly password: string;
+  /** 16 hex of sha256('fp2:' + the sealed text): identifies this saved password for the circuit breaker. Never a hash of the
+   *  password itself: the breaker's row is stored unsealed, and a weak password could be guessed from it offline. */
+  readonly fingerprint: string;
+}
+
+/**
+ * The password of `o` and its fingerprint, read from the Durable Object once per call (nothing is cached) and opened with
+ * the account's own additional data; null when it is missing or does not open (another server or user, another account,
+ * another deployment key, tampering). A malformed owner is a bare internal; a state failure is
+ * internal{state_unavailable | state_method_missing}, as appClientSecret.
+ */
+export async function accountLogin(env: Env, o: PasswordOwner): Promise<AccountLogin | null> {
+  const hash = await ownerHash(o);
+  const aad = `acct1:${o.account}:${hash}`;
+  let row: { sealed: string; at: number } | null;
+  try {
+    row = await stateCall(getState(env), 'secretGet', `acct:${o.account}:${hash.slice(0, 12)}`);
+  } catch (e) {
+    const missing = e instanceof BridgeError && e.code === 'internal' && e.detail.reason === 'state_method_missing';
+    throw new BridgeError('internal', { reason: missing ? 'state_method_missing' : 'state_unavailable' });
+  }
+  const m = row !== null && typeof row === 'object' && typeof row.sealed === 'string' ? SEALED_RE.exec(row.sealed) : null;
+  if (m === null) return null;
+  const key = await appSecretKey(env);
+  if (key === null) return null;
+  let password: string;
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: freshBytes(b64urlDecode(m[1]!)), additionalData: freshBytes(encoder.encode(aad)) },
+      key, freshBytes(b64urlDecode(m[2]!)));
+    password = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(pt);
+  } catch {
+    return null;
+  }
+  if (!ACCOUNT_PASSWORD_RE.test(password)) return null;
+  // Of the sealed text (`m[0]`: all of it), which is new on every save, so a newly saved password closes the breaker.
+  return { password, fingerprint: (await sha256Hex(`fp2:${m[0]}`)).slice(0, 16) };
+}
+
+/**
+ * The `Authorization` value `Basic base64(utf8(user:password))` of `o` for a DAV request, or null when accountLogin gives none.
+ * `user` must be the account's own user name (`o.endpoints.user`); only for ICLOUD_PANEL_LOGIN, which has none, is it the
+ * deployment's. Another user, an empty one or one with a colon or a control character is a bare internal.
+ */
+export async function accountBasic(env: Env, o: PasswordOwner, user: string): Promise<string | null> {
+  await ownerHash(o);
+  if (typeof user !== 'string' || user === '' || /[:\p{Cc}]/u.test(user) || (o.endpoints.user !== '' && user !== o.endpoints.user)) {
+    throw new BridgeError('internal');
+  }
+  const login = await accountLogin(env, o);
+  if (login === null) return null;
+  let bin = '';
+  for (const b of encoder.encode(`${user}:${login.password}`)) bin += String.fromCharCode(b);
+  return `Basic ${btoa(bin)}`;
+}
+
+/** The breaker fingerprint of `o`'s password, or null when accountLogin gives none, so that no password reaches category code. */
+export async function accountFingerprint(env: Env, o: PasswordOwner): Promise<string | null> {
+  return (await accountLogin(env, o))?.fingerprint ?? null;
 }

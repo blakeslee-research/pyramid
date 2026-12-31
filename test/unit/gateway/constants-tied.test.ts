@@ -388,6 +388,8 @@ describe('the calendar declarations\' request time and response limits are the D
       const routes = (d.egress.http ?? []).flatMap((e) => e.routes);
       expect(routes.map((r) => r.name).sort(), id).toEqual([
         'calendar-probe', 'event-create', 'event-delete', 'event-etag', 'event-get', 'event-put', 'events-query', 'home-list', 'home-set', 'principal',
+        // S5a: only the generic declaration asks /.well-known; iCloud's routes are as they were.
+        ...(id === 'caldav' ? ['well-known'] : []),
       ]);
       for (const r of routes) expect(r.maxResponseBytes ?? d.limits.maxResponseBytes, `${id} ${r.name}`).toBe(LIMITS.davMaxResponseBytes);
     }

@@ -353,14 +353,14 @@ describe('every new module exports exactly the agreed names, with their arities'
   it('the protocol modules and the connectors', () => {
     expect(fns(caldavProto)).toEqual({ caldavUtc: 1, calendarQueryBody: 2, davText: 1, etagFromHeader: 1, ifMatchValue: 1, parentCollection: 1, toCalendarEntry: 2 });
     expect(Object.keys(caldavProto).sort()).toEqual([
-      'CALENDAR_CONTENT_TYPE', 'CALENDAR_PROPFIND_BODY', 'GETETAG_BODY', 'caldavUtc', 'calendarQueryBody', 'davText', 'etagFromHeader', 'ifMatchValue',
+      'CALENDAR_CONTENT_TYPE', 'CALENDAR_OWNER_PROPFIND_BODY', 'CALENDAR_PROPFIND_BODY', 'GETETAG_BODY', 'caldavUtc', 'calendarQueryBody', 'davText', 'etagFromHeader', 'ifMatchValue',
       'parentCollection', 'toCalendarEntry',
     ]);
     expect(fns(connectorIo)).toEqual({
-      davHomeCacheKey: 1, discoverHomeVia: 2, homeCacheValue: 1, isIcloudDavOrigin: 2, multistatusCounted: 1, parseCachedHome: 2, withHomeVia: 3,
+      addressBooksVia: 3, davHomeCacheKey: 1, discoverHomeVia: 2, homeCacheValue: 1, isIcloudDavOrigin: 2, multistatusCounted: 1, parseCachedHome: 2, withHomeVia: 3,
     });
     expect(Object.keys(connectorIo).sort()).toEqual([
-      'DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'homeCacheValue', 'isIcloudDavOrigin', 'multistatusCounted', 'parseCachedHome', 'withHomeVia',
+      'DAV_HOME_TTL_SEC', 'addressBooksVia', 'davHomeCacheKey', 'discoverHomeVia', 'homeCacheValue', 'isIcloudDavOrigin', 'multistatusCounted', 'parseCachedHome', 'withHomeVia',
     ]);
     expect(Object.keys(caldavConn).sort()).toEqual(['caldavConnector', 'caldavImpl']);
     expect(fns(caldavConn)).toEqual({ caldavImpl: 1 });
@@ -385,7 +385,7 @@ describe('the bodies are in place (the call entry refuses a malformed spec with 
     // Each is an exported function of the agreed arity (what each does: the protocol and connector-io tests).
     for (const [f, arity] of [[caldavProto.caldavUtc, 1], [caldavProto.calendarQueryBody, 2], [caldavProto.toCalendarEntry, 2], [caldavProto.parentCollection, 1],
       [connectorIo.davHomeCacheKey, 1], [connectorIo.isIcloudDavOrigin, 2], [connectorIo.parseCachedHome, 2], [connectorIo.homeCacheValue, 1],
-      [connectorIo.discoverHomeVia, 2], [connectorIo.withHomeVia, 3], [connectorIo.multistatusCounted, 1]] as const) {
+      [connectorIo.discoverHomeVia, 2], [connectorIo.withHomeVia, 3], [connectorIo.multistatusCounted, 1], [connectorIo.addressBooksVia, 3]] as const) {
       expect([typeof f, f.length]).toEqual(['function', arity]);
     }
     expect(connectorIo.DAV_HOME_TTL_SEC).toBe(86_400);

@@ -8,7 +8,9 @@
 // switches off and on, the allowlist, the change log and undo: restricting changes without the passkey, widening ones with
 // a step-up), the S3 tools (the Tools page, hide without and rename with the passkey, a hostile description shown as text,
 // restore, a preset built through the form with the preview checked, the guided "send only to certain people" flow, what the
-// MCP tool list then shows, Activity paging past row 500 against seeded rows, undo), and every owner action from the page its form lives on (OAuth client
+// MCP tool list then shows, Activity paging past row 500 against seeded rows, undo), the S5a accounts at other providers (add
+// with the passkey, a refused form, the connection check against names that never resolve, switches, a new password,
+// removal, the iCloud password set and taken back), and every owner action from the page its form lives on (OAuth client
 // create/rotate, single-use action tokens, second passkey and its deletion, kill switch, arm/disarm, circuit reset,
 // revoke one/all grants), complete
 // OAuth authorization-code flows acting as Claude's client (metadata, PKCE S256, consent with a fresh passkey
@@ -533,10 +535,12 @@ try {
   await goto(PANEL.accounts);
   const fam = await page.locator('h3:text-is("Capabilities") + .tw table tbody tr').allTextContents();
   // Each row: a plain label, then the raw family code as secondary text, then the switch and effective state.
-  check('seven iCloud families on and effective, the two linked work-account families off, each with a plain label and its code',
-    fam.length === 9 && fam.slice(0, 7).every((t) => /onon$/.test(t.replace(/\s/g, '')))
+  check('seven iCloud families on and effective, the two work-account and three other-provider families off, each with a plain label and its code',
+    fam.length === 12 && fam.slice(0, 7).every((t) => /onon$/.test(t.replace(/\s/g, ''))) && fam.slice(7).every((t) => /offoff$/.test(t.replace(/\s/g, '')))
       && fam[0].replace(/\s/g, '') === 'iCloudmail:readmail.readonon' && fam[4].replace(/\s/g, '') === 'iCloudcalendar:writecalendar.writeonon'
-      && fam[7].replace(/\s/g, '') === 'Microsoft365mail:readm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'Gmailmail:readgmail.mail.readoffoff', fam);
+      && fam[7].replace(/\s/g, '') === 'Microsoft365mail:readm365.mail.readoffoff' && fam[8].replace(/\s/g, '') === 'Gmailmail:readgmail.mail.readoffoff'
+      && fam[9].replace(/\s/g, '') === 'Othermail:readother.mail.readoffoff' && fam[10].replace(/\s/g, '') === 'Othercalendar:readother.calendar.readoffoff'
+      && fam[11].replace(/\s/g, '') === 'Othercontacts:readother.contacts.readoffoff', fam);
   const addHint = ((await page.locator('#add-account-hint').textContent()) ?? '').trim();
   check('no provider app yet: the Accounts page points to Provider apps first and offers no sign-in link',
     addHint.includes('Provider apps') && (await page.locator('a[href^="/owner/link/start"]').count()) === 0
@@ -1460,6 +1464,143 @@ try {
   await goto(PANEL.changes);
   check('the change log names the web tool changes and never the key',
     ((await page.locator('#changes').textContent()) ?? '').includes('Web tool look_up_place') && !(await page.content()).includes(WEB_KEY));
+
+  // ============================================================================================ 9d. accounts at other providers (S5a)
+  // An account at another provider is added with the passkey; its password is shown nowhere. The servers are names under
+  // .invalid, which never resolve, so nothing leaves this machine: the connection check then says that they could not be
+  // reached. The iCloud password is set on the panel and taken back again, so later steps use the deployment's.
+  step('9d. Accounts at other providers: add with the passkey, a refused form, the check, switches, a new password, removal; the iCloud password');
+  await budget(26);
+  const ACCOUNT_PW = 'FAKE-account-pw-Vt63kq';
+  const ICLOUD_PW = 'abcd-efgh-ijkl-mnop';
+  const accountUrl = '/owner/provider-account?id=provider-check';
+  if (HAS_LINK_KEY) {
+    await goto(PANEL.accounts);
+    await page.click('#add-provider-account a');
+    await page.waitForURL(`${ORIGIN}/owner/provider-account?new=1`);
+    check('Accounts offers another provider, with five ready-made choices', (await page.locator('#provider-choices [data-choice]').count()) === 5);
+    await page.click('#provider-choices [data-choice="fastmail"] a');
+    await page.waitForSelector('#provider-form');
+    check('a ready-made choice fills in the server names and leaves the password box empty',
+      (await page.locator('#provider-form input[name="imapHost"]').inputValue()) === 'imap.fastmail.com'
+        && (await page.locator('#provider-form input[name="secret"]').inputValue()) === '');
+    await goto('/owner/provider-account?new=1&choice=other');
+    await page.fill('#provider-form input[name="label"]', 'Provider check');
+    await page.fill('#provider-form input[name="address"]', 'someone@example.invalid');
+    await page.fill('#provider-form input[name="secret"]', ACCOUNT_PW);
+    await page.check('#provider-form input[name="calendar"]');
+    await page.check('#provider-form input[name="contacts"]');
+    await page.fill('#provider-form input[name="imapHost"]', 'localhost');
+    await page.fill('#provider-form input[name="smtpHost"]', 'smtp.example.invalid');
+    await page.fill('#provider-form input[name="calendarRoot"]', 'dav.example.invalid');
+    await page.fill('#provider-form input[name="contactsRoot"]', 'dav.example.invalid');
+    expectHttpErrors = true; // a refused account form is answered 422 with the form again
+    await page.click('#provider-form button[type="submit"]');
+    await page.waitForSelector('#provider-refused');
+    expectHttpErrors = false;
+    check('a refused form keeps what was typed, but not the password',
+      (await page.locator('#provider-form input[name="imapHost"]').inputValue()) === 'localhost'
+        && (await page.locator('#provider-form input[name="secret"]').inputValue()) === '' && !(await page.content()).includes(ACCOUNT_PW));
+    await page.fill('#provider-form input[name="imapHost"]', 'imap.example.invalid');
+    await page.fill('#provider-form input[name="secret"]', ACCOUNT_PW);
+    await page.click('#provider-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+    await dumpPage('confirm-add-provider-account');
+    check('the confirm page names the servers that get the password, what Claude may do and the missing mail filter, and asks for the passkey',
+      (await direction()) === 'widen' && ((await page.locator('#plan-servers').textContent()) ?? '').includes('imap.example.invalid')
+        && (await page.locator('#plan-may li').count()) >= 3 && (await page.locator('#plan-filter').getAttribute('data-filter-state')) !== null
+        && !(await page.content()).includes(ACCOUNT_PW), await direction());
+    await page.fill('#confirm-change input[name="secret"]', ACCOUNT_PW);
+    await confirmPlan(`${accountUrl}&notice=settings-applied`);
+    await dumpPage('provider-account');
+    check('the account page says the password is stored, never the password',
+      (await page.locator('[data-password="stored"]').count()) === 1 && !(await page.content()).includes(ACCOUNT_PW));
+
+    await budget(16);
+    await page.click('#check-form button[type="submit"]');
+    await page.waitForSelector('#check-results', { timeout: 60_000 });
+    await dumpPage('provider-check');
+    check('Check the connection says per service that it did not work, and shows no password',
+      (await page.locator('#check-results [data-check]').count()) === 4 && (await page.locator('#check-results [data-ok="0"]').count()) === 4
+        && !(await page.content()).includes(ACCOUNT_PW), await page.locator('#check-results').textContent());
+
+    await goto(accountUrl);
+    await page.uncheck('#provider-switches-form input[name="mailSend"]');
+    await page.click('#provider-switches-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+    check('switching sending off only restricts: no passkey', (await direction()) === 'narrow', await direction());
+    await confirmPlan('/owner/accounts?notice=settings-applied');
+
+    await budget(16);
+    await goto(accountUrl);
+    await page.fill('#provider-form input[name="secret"]', `${ACCOUNT_PW}-new`);
+    await page.click('#provider-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+    check('a new password needs the passkey', (await direction()) === 'widen', await direction());
+    await page.fill('#confirm-change input[name="secret"]', `${ACCOUNT_PW}-new`);
+    await confirmPlan(`${accountUrl}&notice=settings-applied`);
+
+    await budget(16);
+    await page.click('form:has(input[name="edit"][value="provider-remove"]) button');
+    await page.waitForURL(planUrl);
+    check('removing the account only restricts, and says the stored password is deleted next',
+      (await direction()) === 'narrow' && ((await page.locator('#plan-removal').textContent()) ?? '').includes('stored password'), await direction());
+    await page.click('#confirm-change button[type="submit"]');
+    await page.waitForSelector('#cleanup-form');
+    await page.click('#cleanup-form button[type="submit"]');
+    await page.waitForSelector('#cleaned');
+    check('the clean-up deletes what was stored for it', ((await page.locator('#cleaned').textContent()) ?? '').includes('provider-check'),
+      await page.locator('#cleaned').textContent());
+
+    await budget(20);
+    await goto('/owner/account?id=icloud');
+    check('iCloud says which password is in use and warns never to type the Apple Account password',
+      (await page.locator('#icloud-password-source').getAttribute('data-source')) === 'deployment' && (await page.locator('#icloud-password-warning').count()) === 1);
+    await page.fill('#icloud-password-form input[name="secret"]', ICLOUD_PW);
+    await page.click('#icloud-password-form button[type="submit"]');
+    await page.waitForURL(planUrl);
+    check('setting the iCloud password needs the passkey, and the page never holds it',
+      (await direction()) === 'widen' && !(await page.content()).includes(ICLOUD_PW), await direction());
+    await page.fill('#confirm-change input[name="secret"]', ICLOUD_PW);
+    await confirmPlan('/owner/account?id=icloud&notice=settings-applied');
+    check('now the password stored on the panel is in use',
+      (await page.locator('#icloud-password-source').getAttribute('data-source')) === 'panel' && !(await page.content()).includes(ICLOUD_PW));
+    await page.click('form:has(input[name="edit"][value="icloud-password-back"]) button');
+    await page.waitForURL(planUrl);
+    check('going back to the deployment’s password needs the passkey too', (await direction()) === 'widen', await direction());
+    await confirmPlan('/owner/account?id=icloud&notice=settings-applied');
+    check('the deployment’s password is in use again', (await page.locator('#icloud-password-source').getAttribute('data-source')) === 'deployment');
+    await goto(PANEL.changes);
+    check('the change log names the account changes and never a password',
+      ((await page.locator('#changes').textContent()) ?? '').includes('Provider check') && !(await page.content()).includes(ACCOUNT_PW)
+        && !(await page.content()).includes(ICLOUD_PW));
+  } else {
+    // Without LINKED_TOKEN_KEY nothing secret can be stored: every form says so in words. (Web tool keys: step 9c.)
+    const refused = async () => {
+      expectHttpErrors = true;
+      await page.waitForSelector('#plan-refused, #provider-refused');
+      expectHttpErrors = false;
+      return ((await page.locator('#plan-refused, #provider-refused').textContent()) ?? '').includes('LINKED_TOKEN_KEY');
+    };
+    await goto(PANEL.apps);
+    await page.fill('#add-google-app input[name="clientId"]', '1234567890-browsercheck.apps.googleusercontent.com');
+    await page.fill('#add-google-app input[name="secret"]', APP_SECRET);
+    expectHttpErrors = true;
+    await page.click('#add-google-app button[type="submit"]');
+    check('without LINKED_TOKEN_KEY a client secret is refused in words', await refused());
+    await goto('/owner/provider-account?new=1&choice=fastmail');
+    await page.fill('#provider-form input[name="label"]', 'Provider check');
+    await page.fill('#provider-form input[name="address"]', 'someone@example.invalid');
+    await page.fill('#provider-form input[name="secret"]', ACCOUNT_PW);
+    expectHttpErrors = true;
+    await page.click('#provider-form button[type="submit"]');
+    check('without LINKED_TOKEN_KEY an account password is refused in words', await refused());
+    await goto('/owner/account?id=icloud');
+    await page.fill('#icloud-password-form input[name="secret"]', ICLOUD_PW);
+    expectHttpErrors = true;
+    await page.click('#icloud-password-form button[type="submit"]');
+    check('without LINKED_TOKEN_KEY the iCloud password is refused in words', await refused());
+  }
 
   // ============================================================================================ 10. passkeys
   step('10a. The first passkey still signs in');

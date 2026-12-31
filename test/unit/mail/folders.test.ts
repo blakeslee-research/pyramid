@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { MailboxRole } from '../../../src/core/config';
 import { BridgeError } from '../../../src/core/errors';
 import {
-  decodeFolderCache, encodeFolderCache, isSelectable, requireRole, resolveFolder, resolveRoles, roleOf, type FolderEntry,
+  decodeFolderCache, encodeFolderCache, isSelectable, isViewFlagged, requireRole, resolveFolder, resolveRoles, roleOf, wideNameRole, type FolderEntry,
 } from '../../../src/protocols/imap/folders';
 import { testConfig } from '../../fakes/test-deps';
 
@@ -155,5 +155,57 @@ describe('folder cache (mail:folders)', () => {
     [JSON.stringify({ v: 1, f: [['a', '/', Array(65).fill('\\X')]] }), 'too many flags'],
   ] as [string | null, string][])('rejects %j (%s)', (s, _label) => {
     expect(decodeFolderCache(s)).toBeNull();
+  });
+});
+
+// =====================================================================================================================
+// S5a: accounts at other providers
+
+describe('S5a: the wider name table (the generic IMAP connector only)', () => {
+  const wide = (entries: FolderEntry[], overrides: Partial<Record<MailboxRole, string>> = {}) => resolveRoles(entries, overrides, { wideNames: true });
+  const dot = (name: string, ...flags: string[]): FolderEntry => ({ name, delimiter: '.', flags });
+
+  it('finds the roles by the names providers use, in any letter case and on the last path segment', () => {
+    expect(wide([f('INBOX'), f('Sent Items'), f('DRAFT'), f('Deleted Items'), f('Junk E-mail'), f('Archives')])).toEqual({
+      inbox: 'INBOX', sent: 'Sent Items', drafts: 'DRAFT', trash: 'Deleted Items', junk: 'Junk E-mail', archive: 'Archives' });
+    expect(wide([dot('INBOX'), dot('INBOX.Sent'), dot('INBOX.Drafts'), dot('INBOX.Trash'), dot('INBOX.spam'), dot('INBOX.Archive')])).toEqual({
+      inbox: 'INBOX', sent: 'INBOX.Sent', drafts: 'INBOX.Drafts', trash: 'INBOX.Trash', junk: 'INBOX.spam', archive: 'INBOX.Archive' });
+    expect(wide([f('INBOX'), f('Gesendet'), f('Entwürfe'.normalize('NFD')), f('Papierkorb')])).toMatchObject({ sent: 'Gesendet', drafts: 'Entwürfe'.normalize('NFD'), trash: 'Papierkorb', junk: null, archive: null });
+  });
+
+  it('comes last: an owner\'s choice, a flag and the plain names win; a missing choice stays missing', () => {
+    expect(wide([f('INBOX'), f('Sent Items'), f('Outbox copies', '\\Sent')]).sent).toBe('Outbox copies');
+    expect(wide([f('INBOX'), f('Mail/Sent'), f('Sent')]).sent).toBe('Sent');
+    expect(wide([f('INBOX'), f('Sent Items'), f('Mine')], { sent: 'Mine' }).sent).toBe('Mine');
+    expect(wide([f('INBOX'), f('Sent Items')], { sent: 'Gone' }).sent).toBeNull();
+    // A whole name before a last segment, by the table's order.
+    expect(wide([f('INBOX'), f('Old/Sent Items'), f('Sent Items')]).sent).toBe('Sent Items');
+  });
+
+  it('never gives a role to an unselectable folder or a view', () => {
+    expect(wide([f('INBOX'), f('Archives', '\\Noselect'), f('Old/Archives', '\\All')]).archive).toBeNull();
+  });
+
+  it('without it nothing changes: iCloud\'s rules know none of these names', () => {
+    for (const set of [ICLOUD, SPECIAL]) expect(resolveRoles(set, {}, {})).toEqual(resolveRoles(set, {}));
+    expect(resolveRoles([f('INBOX'), f('Sent Items'), f('Spam')], {})).toMatchObject({ sent: null, junk: null });
+  });
+
+  it('a role still missing is folder_role_missing', () => {
+    expect(err(() => requireRole(wide([f('INBOX'), f('Notes')]), 'archive'))).toEqual({ code: 'unsupported', detail: { reason: 'folder_role_missing' } });
+  });
+
+  it('wideNameRole: what a name stands for, whoever holds the role', () => {
+    expect([f('Entwürfe'), dot('INBOX.Sent'), f('Sent Mail'), f('Spamverdacht'), f('Notes'), f('Sent/2026'), { name: 'Trash', delimiter: null, flags: [] }].map(wideNameRole))
+      .toEqual(['drafts', 'sent', 'sent', 'junk', null, null, 'trash']);
+  });
+});
+
+describe('S5a: isViewFlagged', () => {
+  it('\\All, \\Flagged and \\Important in any letter case, and nothing else', () => {
+    for (const x of ['\\All', '\\ALL', '\\flagged', '\\Important']) expect(isViewFlagged(['\\HasNoChildren', x]), x).toBe(true);
+    expect(isViewFlagged(new Set(['\\all']))).toBe(true);
+    for (const x of ['\\Sent', '\\Archive', '\\Junk', '\\HasChildren', 'All', '\\Allow', '\\NoSelect']) expect(isViewFlagged([x]), x).toBe(false);
+    expect(isViewFlagged([])).toBe(false);
   });
 });

@@ -278,7 +278,7 @@ An app-specific password lets one application use your mail, calendar and contac
 
 Enter the password exactly as Apple shows it, with the hyphens. Whether iCloud also needs it without hyphens has not been verified. If the first call fails with `upstream_auth_failed` and the usernames are right, store it again without hyphens (see [LIVE-TEST.md](LIVE-TEST.md) item 4.0a, and do not retry more than twice: three failures in a row pause iCloud access until you fix the password).
 
-Without this secret, all Apple families are off (`password_missing`).
+Without this secret, all Apple families are off (`password_missing`). (Since S5a, [section 33](#33-updating-a-live-deployment-s5a-accounts-at-other-providers), you can also set the app-specific password on the owner panel, which then wins over this secret.)
 
 > **Important:** if you ever change your Apple Account password, Apple revokes **all** app-specific passwords at once. The bridge then stops working until you create a new one and update the secret (see [OPERATIONS.md](OPERATIONS.md#when-the-apple-account-password-changes)).
 
@@ -296,6 +296,8 @@ Paste the printed value (48 characters) at the prompt. (`openssl rand -hex 24` w
 If Wrangler says the Worker does not exist yet and offers to create it, accept: that is how the secret is attached before the first deploy. Deploying first and setting the secrets afterwards is also safe, because everything fails closed until the secrets exist.
 
 ### 6.3 Optional: the sealing key for Google and Microsoft accounts
+
+(Since S4 and S5a the same key also seals web tool keys and the passwords of accounts at other providers, and of iCloud when you set it on the panel.)
 
 Needed only when you add Google or Microsoft mail accounts on the owner panel ([section 29](#29-updating-a-live-deployment-s2-google-and-microsoft-accounts-and-a-panel-that-manages-things)), and **required** then: no provider app or sign-in can be stored without it (section 29 says what the panel shows while it is missing). `LINKED_TOKEN_KEY` seals what the panel stores: the apps' client secrets and each account's sign-in. It is a strong random value, like the setup token, and you can set it any time before you enter your first app on the panel:
 
@@ -1587,7 +1589,7 @@ pnpm exec wrangler secret put LINKED_TOKEN_KEY
 
 Paste the value `openssl` printed when Wrangler asks for it, and keep a copy in your password manager. `wrangler secret put` makes the new value live by itself: **nothing else has to be deployed**.
 
-**What the panel shows without it** (so you can tell): the **Provider apps**, **Accounts** and **Add an account** pages open with a warning that starts "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak" and gives the command above; the **Configuration problems** list shows the same sentence once an account exists (the code `linked_token_key_missing` stays beside it); an account's card says "Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak", and its Sign in button is not offered. Confirming an app on the confirm page would still fail with an internal error, and a sign-in that is somehow started stops with the same sentence. Fix it with the command above and reload.
+**What the panel shows without it** (so you can tell): the **Provider apps**, **Accounts** and **Add an account** pages open with a warning that starts "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak" and gives the command above; the **Configuration problems** list shows the same sentence once an account exists (the code `linked_token_key_missing` stays beside it); an account's card says "Signing in is not possible yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak", and its Sign in button is not offered. Confirming an app on the confirm page would still fail with an internal error (from S5a, section 33, it is refused in words instead, and nothing is saved), and a sign-in that is somehow started stops with the same sentence. Fix it with the command above and reload.
 
 Keep it set. Changing or deleting it makes every stored client secret and sign-in unreadable; you would then re-enter the secrets and sign in again (nothing leaks).
 
@@ -2112,7 +2114,7 @@ The contract is [GATEWAY-CONTRACTS.md C§32](GATEWAY-CONTRACTS.md#c32-amendments
 
    Paste the value when Wrangler asks and keep a copy in your password manager. **If it is already set, do not replace it:** a new value makes every stored secret, sign-in and web tool key unreadable.
 
-   **What the panel shows without it:** the Web tools page and the tool editor start with "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. …". A tool with a typed key is refused when you press the review button (and at the confirm step, if the secret went away in between): the editor comes back with "Nothing was saved" and "A key cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the key you typed was not kept. …". Set the secret, then type the key again. **Tools without a key work whether it is set or not.**
+   **What the panel shows without it:** the Web tools page and the tool editor start with "Pyramid cannot store app secrets, sign-ins or web tool keys yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. …". A tool with a typed key is refused when you press the review button (and at the confirm step, if the secret went away in between): the editor comes back with "Nothing was saved" and "A key cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the key you typed was not kept. …". Set the secret, then type the key again. **Tools without a key work whether it is set or not.** (From S5a, section 33, the first of these sentences also names account passwords.)
 
 ### Deploy
 
@@ -2215,6 +2217,165 @@ Then sign in with a passkey. **What you will see while rolled back:**
 - While rolled back, do not give a preset or a renamed tool the name of a web tool: after you roll forward, the preset or tool keeps the name and the web tool is switched off and listed as no longer working.
 
 Deploying S4 again brings the web tools back, with their keys (as long as `LINKED_TOKEN_KEY` has not changed).
+
+⚠️ **Never go back further than F1 without reading [Rolling back F1](#rolling-back-f1):** S3 refuses all mail while a mail filter is stored, and any build older than S3 **shows filtered mail to Claude**.
+
+---
+
+## 33. Updating a live deployment: S5a (accounts at other providers)
+
+**What you will see:**
+
+- On **Accounts**, a button **Add an account at another provider** (the **Add an account** page also has an **Another provider** button). It offers **Fastmail**, **mailbox.org**, **Yahoo (mail only)**, **iCloud (another Apple Account)** and **Other**.
+- On each such account's page, a **Check the connection** button.
+- On the iCloud page (**Accounts**, the iCloud card, **Change what Claude may do here**), a new box **App-specific password**, so you can set it without the command line.
+- **Nothing changes for Claude until you add an account.**
+
+The page says what such an account is: "An account at another provider: mail, calendars and contacts of a service that offers the standard ways in (IMAP and SMTP, CalDAV, CardDAV) with a password, or a further Apple Account. Pyramid sends the password only to the servers you see here, stores it encrypted and never shows it again. Claude never sees the password or the servers."
+
+> ⚠️ **Pyramid signs in to those servers with that password, and Claude can then read what the switches allow.** Use an app password where your provider offers one, and check the server names on the confirm page. Read [What to know about these accounts](#what-to-know-about-these-accounts) first.
+
+The contract is [GATEWAY-CONTRACTS.md C§33](GATEWAY-CONTRACTS.md#c33-amendments-from-the-s5a-build-accounts-at-other-providers-and-the-icloud-password-on-the-panel); how to run the pages day to day is in [OPERATIONS.md](OPERATIONS.md#accounts-at-other-providers).
+
+**What you can do afterwards**
+
+- Add up to **16 accounts**: mail, calendars and contacts, or any of the three. Claude uses them beside your others, with the same tools.
+- Give each account its own switches, send list, daily limits and mail filter. An account’s own send list only narrows the one for all accounts, and an `OUTBOUND_ALLOWLIST` in the file limits both.
+- Set or take back iCloud's **app-specific password** on the panel.
+- Daily limits on the **Policy** page now really count across all accounts, as the page says.
+
+### What changes at the moment of the deploy, and what does not
+
+- **Claude sees the same tools as before**, byte for byte, until you add an account.
+- **The panel has the same ten pages.** The **Capabilities** table on **Accounts** gains three rows, **Other mail**, **Other calendar** and **Other contacts: read**, all off until you add an account.
+- **No new setting, deployment secret or binding, and no storage change or migration.** `wrangler.jsonc` is unchanged, and the Overview's last line still reads `Storage schema v6 (oldest compatible code: v3; this code: v6)`.
+- **The way iCloud mail is sent changes in one detail** (how the connection is switched to encrypted). This is the only change to how your iCloud account is reached, and it is why the first check below is a real send.
+- **A daily limit set on the Policy page is now one total for all accounts.** Claude's `account_info` shows it under `global` instead of under each account. Its count starts at zero on the day of the deploy, so **that one day the limit can be exceeded once.** Limits set on one account, and the `LIMIT_*` lines in the file, work as before.
+- **Delete unused secrets** on **Provider apps** now also covers the passwords of removed accounts.
+- **The commit contains** accounts at other providers (the settings section, the network and password code, the panel pages), the iCloud password on the panel, two repairs (calendar and contacts servers other than iCloud, and the shared daily limits), its tests and these documents.
+
+### Before deploying
+
+1. **Sections 31 (F1, commit `40dfa6b`) and, if you deploy it first, 32 (S4, commit `ecf4664`) are done.** You can deploy S4 and S5a **one after the other, or together in one deploy**. Which one you do decides what "one step back" is:
+
+   | What you do | One step back is |
+   |---|---|
+   | S4 goes live first, S5a later | **S4** (`ecf4664`) |
+   | S4 and S5a go live together | **F1** (`40dfa6b`), and S4's web tools go with it |
+
+2. Deploy from a **clean checkout of the commit that adds this section**.
+3. **To store any password, `LINKED_TOKEN_KEY` must be set.** It is the same deployment secret that seals your sign-ins and web tool keys ([section 29](#required-before-any-app-can-be-stored-set-linked_token_key)). Check in your own terminal that it is there (this shows names only):
+
+   ```bash
+   pnpm exec wrangler secret list
+   ```
+
+   If it is missing, create it with `openssl rand -base64 36` and `pnpm exec wrangler secret put LINKED_TOKEN_KEY`, and keep a copy in your password manager. **If it is already set, do not replace it.**
+
+   **What the panel shows without it:** the account form is refused with "A password cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the password you typed was not kept. …". Set the secret, then type the password again.
+
+### Deploy
+
+1. **Note the UTC time.** It is your reference point if the store ever needs recovery.
+2. Run the checked deploy, and note the **rollback target** (the version that was live) and the UTC time it prints:
+
+   ```bash
+   pnpm run deploy:checked
+   ```
+
+   The rollback rehearsal inside it (`pnpm test:rehearsal`) pairs S4 (`ecf4664`) with this version on one local store, in six steps:
+
+   1. S4 stores its own data: two web tools, one sealed key and a mail filter.
+   2. This version opens that store: tools, instructions, account list, mail read, revision, secrets and schema are identical.
+   3. This version stores a provider account, the panel’s iCloud password, a shared drafts limit (and charges it) and a mail filter entry for the account. The fake servers accept only the right password.
+   4. Rolled back to S4: tools, instructions, accounts and filtered mail match what S4 showed, the provider account is refused, iCloud uses the deployment secret, the panel pages load, and sealed values and counters are unchanged.
+   5. S4 edits a setting: the `providers` section stays byte for byte, undoing that edit counts as widening, and “forget unused secrets” deletes nothing.
+   6. This version again: the account and both passwords work and the counters continue.
+
+   It must end with `rehearsal: OK — S4 -> S5a -> S4 -> S5a on one persisted store (ecf4664 -> <tree>)`. **If it fails, do not deploy.**
+
+3. **If F1 is still what is live** (S4 was not deployed on its own), **also** run the rehearsal against F1 before deploying, because `deploy:checked` runs only the S4 pairing:
+
+   ```bash
+   REHEARSAL_STACKED=40dfa6b pnpm test:rehearsal
+   ```
+
+   It runs the same six steps with F1 in S4’s place (F1 has no web tools, so its own data is the mail filter alone). It must end with `rehearsal: OK — the older build 40dfa6b -> S5a -> the older build 40dfa6b -> S5a on one persisted store (40dfa6b -> <tree>)`. **If it fails, do not deploy.**
+
+**Proof results: see the commit message.**
+
+Do not use a split or gradual deployment, and do not edit the Durable Object's storage by hand.
+
+### First checks
+
+Stop and roll back at the first real failure (see [Rolling back S5a](#rolling-back-s5a)). Have `pnpm exec wrangler tail` open.
+
+1. **Send one real email from iCloud, first.** Ask Claude to send a short message to your own address (it must be on your send allowlist). It should report it as sent, arrive, and have a copy in Sent.
+   - **If sending worked before the deploy and fails now**, roll back and report it.
+   - **If sending already fails on the version you have live today**, this step is expected to be the fix (the old version passes an option for encryption that Cloudflare now lists as not supported). It has not been tried against iCloud.
+2. **Sign in with a passkey and open Accounts.** Your cards are as before, with the two buttons for adding accounts.
+3. **Open the iCloud page.** Under **App-specific password** it reads "In use now: the deployment’s secret APPLE_APP_PASSWORD (set from the command line)."
+4. **In Claude:** run `account_info` and one `mail_search` with a small limit. Both return what they returned before, apart from the Policy-page limits described above.
+
+Then do the short run in [LIVE-TEST.md](LIVE-TEST.md) section 16.
+
+### Adding an account
+
+1. **Accounts**, **Add an account at another provider**, and pick a choice. The choice only fills in the server names; you can change them (not for iCloud).
+2. Give it a **Name**, the **Email address**, the **User name** only if it differs, and the **Password** (use an app password). Tick **Mail**, **Calendar**, **Contacts**.
+3. **Review the new account.** The check page says, under "The password you type will be sent to these servers, and to no other:", every server and port, what Claude may do there, and which mail filter applies (or that none does). Type the password once more and **Confirm with passkey and save**.
+4. On the account's page press **Check the connection**. It signs in to each service and lists the folders (with the role each plays), calendars and address books it finds, or says what is wrong. It reads no mail, event or contact and sends nothing.
+5. **Start a new Claude conversation** if Claude does not see the account.
+
+**Google, Gmail and Outlook addresses are refused here** ("This service is reached in its own way: add a Google or Microsoft account under “Add an account” instead."). Use the Google or Microsoft sign-in (section 29).
+
+### What to know about these accounts
+
+- **The mail filter.** An account without settings of its own follows the settings for all accounts. If you have no filter, **Claude sees all the mail it may read there**; the check page says so.
+- **Folder rules can miss.** Where a message can sit in several folders (Fastmail's labels mode), a folder rule hides it only in the folder you named; where a combined "All mail" folder is not marked as such, a hidden message can be seen there. Rules for a sender or words in the subject, and categories, are not affected.
+- **A new account starts with everything you ticked switched on**, but an email to anyone not on your send list is saved as a draft.
+- **Shared calendars** of the account can only be read until you allow them on the account's page.
+- **Only the standard secure ports** (993, 465 or 587, 443) and certificates from public authorities work. A server behind Cloudflare's own addresses, with a self-signed certificate or with old encryption cannot be used.
+- **One password per account,** and one address book. A provider with different passwords for mail and calendar needs two accounts.
+- **Wrong password:** after three refusals Pyramid stops trying that account until you save a new password or press **Check the connection**. Your provider may lock the account on its own after refusals.
+- **The same mailbox twice is refused,** but two names your provider treats as one (an alias) are not recognised.
+- **Your provider learns the gateway's domain.**
+- **Calendars of a provider:** whether invitations are emailed depends on that provider's server, and Claude is told so.
+
+*Not in this step:* other sign-in providers (OAuth) than Google and Microsoft, JMAP, POP3, Exchange, other ports, private certificates, a mail filter for calendars or contacts, downloading and restoring your settings (the next step).
+
+### Check the logs
+
+| Search | Meaning and action |
+|---|---|
+| `"event":"owner_action"` with `"decision":"provider-check"` | A connection check; a line with `"upstream"` and `"code"` names a service that failed |
+| `"event":"owner_settings"` with `paths` under `providers/` | A saved change of an account or of the iCloud password. A line you did not cause: see [OPERATIONS.md](OPERATIONS.md#incident-response-runbook) |
+| `"event":"tool_call"` with an error `code` (the line names the tool, not the account) | A call failed; open **Accounts**: the card and the account's page say what to do ([OPERATIONS.md](OPERATIONS.md#accounts-at-other-providers)) |
+| **Stop:** `"reason":"account_mismatch"` | A fault of the build. Switch the account off and report it |
+| **Stop:** a password in any log line | Must never appear. Remove the account, revoke the password at the provider and report it |
+
+### If something misbehaves
+
+**Fix forward first.** **Switch off** the account (no passkey), or **Remove** it. To take back a change, use **Undo** on **Changes**. To stop Claude altogether, turn the **kill switch** on (Overview). For the iCloud password, **Use the deployment’s password again** takes the panel's back (passkey).
+
+### Rolling back S5a
+
+Roll back **one step**, to the version `deploy:checked` printed (S4, `ecf4664`, if S4 went live first; else F1, `40dfa6b`), with the same command as before:
+
+```bash
+pnpm exec wrangler rollback <version-id> --durable-objects-code-update-mode immediate
+```
+
+Then sign in with a passkey. **What you will see while rolled back:**
+
+- **The accounts at other providers are gone from Claude's list** and from the panel. The older version ignores their settings and keeps them, passwords included. Nothing Claude can do gets wider **with these accounts**.
+- **iCloud uses the deployment's `APPLE_APP_PASSWORD` again**, not a password set on the panel. ⚠️ **If you set a new app-specific password on the panel and then revoke the old one at Apple, iCloud stops while rolled back.** As long as you might roll back, put the new password into the deployment secret too (`pnpm exec wrangler secret put APPLE_APP_PASSWORD`) before you revoke the old one.
+- ⚠️ **Do not give a new Google or Microsoft account the name of an account you added here.** After rolling forward the sign-in account keeps the name and the other one is listed as not usable; removing the sign-in account with its clean-up then also deletes that password, and you have to type it again.
+- **A limit on the Policy page is counted per account again,** so it is looser than on this version.
+- **Changes** still lists your account changes. Do not **Undo** them while rolled back unless you mean it.
+- If you went back to F1, S4's web tools are gone too ([section 32](#rolling-back-s4)).
+
+Deploying S5a again brings the accounts back, with their passwords (as long as `LINKED_TOKEN_KEY` has not changed).
 
 ⚠️ **Never go back further than F1 without reading [Rolling back F1](#rolling-back-f1):** S3 refuses all mail while a mail filter is stored, and any build older than S3 **shows filtered mail to Claude**.
 

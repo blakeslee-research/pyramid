@@ -49,6 +49,8 @@ const CLASSIFIED: Readonly<Record<string, Readonly<Record<string, Where>>>> = {
   'src/gateway/oauth/seal.ts': {},
   'src/core/egress.ts': {
     openTcp: OUTSIDE('IMAP and SMTP sockets'),
+    // S5a: the Authorization value of an account's DAV login, asked by davFetch alone.
+    loginBasic: OUTSIDE('DAV only'),
     readBodyCapped: OUTSIDE('DAV only'),
     davFetch: OUTSIDE('DAV only'),
     readBytesCapped: 'http',

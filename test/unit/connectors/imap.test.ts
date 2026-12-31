@@ -30,6 +30,7 @@ import { LIMITS } from '../../../src/core/limits';
 import type { MailSearchQuery, MailService, MailUpdateRequest } from '../../../src/core/services';
 import type { ByteTransport } from '../../../src/core/transport';
 import type { ComposedMessage, ConnectorHandles, LocalId } from '../../../src/gateway/contract';
+import { missingContainer } from '../../../src/gateway/mail-filter/missing';
 import { CONNECTOR_DECLS, CONNECTORS } from '../../../src/gateway/registry';
 import { createMailService } from '../../oracle/mail-service-head';
 import { encodeFolderCache } from '../../../src/protocols/imap/folders';
@@ -900,6 +901,8 @@ function describeByScanning(name: string, view: ImapFolderView, counts: { readon
     selectable: entry === undefined ? true : isSelectable(entry),
     messages: counts === null ? null : counts.messages,
     unseen: counts === null ? null : counts.unseen,
+    // S5a: a mailbox flagged as a view is marked for the mail filter.
+    ...(['\\all', '\\flagged', '\\important'].some((x) => flags.has(x)) ? { searchFolder: true as const } : {}),
   };
 }
 
@@ -1150,6 +1153,62 @@ describe('update: the first fatal error is held to the closed shape, whatever th
       const r = await viaConnector(worldOf(ICLOUD_MAIL_SEED, tweak), 'write', (c) => c.update!(notes, change));
       expect(r.error, name).toBeUndefined();
       expect((r.value as MailUpdateOutcomeDto).firstFatal, name).toEqual(firstFatal);
+    }
+  });
+});
+
+// =====================================================================================================================
+// S5a: what the generic connector adds for accounts at other providers, and what the iCloud preset keeps
+
+describe('S5a: views and wider folder names', () => {
+  const entries: FolderEntry[] = [
+    { name: 'INBOX', delimiter: '/', flags: [] },
+    { name: 'All Mail', delimiter: '/', flags: ['\\All'] },
+    { name: 'Starred', delimiter: '/', flags: ['\\FLAGGED'] },
+    { name: 'Important', delimiter: '/', flags: ['\\Important'] },
+    { name: 'Important notes', delimiter: '/', flags: [] },
+    { name: 'Copies', delimiter: '/', flags: ['\\Sent'] },
+    { name: 'Gesendet', delimiter: '/', flags: [] },
+    { name: 'Entwürfe', delimiter: '/', flags: [] },
+    { name: 'Old/Spam', delimiter: '/', flags: [] },
+  ];
+  const session = (view: ImapFolderView) => ({ usable: true, folders: async () => view, status: async () => ({ messages: 1, unseen: 0, uidValidity: 1 }), forgetFolders: async () => {},
+    roleFolder: async (r: ImapFolderRole) => requireRole(view.roles, r), resolveFolder: async (i: string, field: string) => resolveFolder(i, view.entries, view.roles, field) });
+  const made = (c: typeof imapConnector | typeof icloudMailConnector, view: ImapFolderView): MailConnector => {
+    const s = session(view);
+    return c.create({ imap: async (_k: string, work: (x: typeof s) => Promise<unknown>) => work(s), deadlineAt: 0, now: () => 0 } as unknown as Parameters<typeof imapConnector.create>[0]);
+  };
+  const viewOver = (wideNames: boolean): ImapFolderView => ({ entries, roles: resolveRoles(entries, {}, { wideNames }), fromCache: false });
+
+  it('a mailbox flagged \\All, \\Flagged or \\Important is marked searchFolder, listed or resolved, by both connectors', async () => {
+    for (const c of [imapConnector, icloudMailConnector]) {
+      const conn = made(c, viewOver(false));
+      expect((await conn.listContainers()).filter((x) => x.searchFolder === true).map((x) => x.fullName)).toEqual(['All Mail', 'Starred', 'Important']);
+      expect((await conn.resolveContainer({ ref: 'All Mail', field: 'folder' })).searchFolder).toBe(true);
+      expect((await conn.resolveContainer({ local: packMailboxLocal('Starred') as LocalId })).searchFolder).toBe(true);
+      // Absent, not false, on an ordinary folder.
+      expect('searchFolder' in (await conn.resolveContainer({ role: 'inbox' }))).toBe(false);
+    }
+  });
+
+  it('the generic connector: a folder named like Drafts or Sent is hinted as one, so it stays a protected destination', async () => {
+    const hints = async (c: typeof imapConnector | typeof icloudMailConnector, wideNames: boolean) => {
+      const out: Record<string, readonly string[]> = {};
+      for (const x of await made(c, viewOver(wideNames)).listContainers()) out[x.fullName] = [...(x.role === null ? [] : [`=${x.role}`]), ...x.roleHints];
+      return out;
+    };
+    expect(await hints(imapConnector, true)).toMatchObject({ Copies: ['=sent'], Gesendet: ['sent'], Entwürfe: ['=drafts'], 'Old/Spam': ['=junk'], 'Important notes': [] });
+    expect(await hints(icloudMailConnector, false)).toMatchObject({ Copies: ['=sent'], Gesendet: [], Entwürfe: [], 'Old/Spam': [] });
+    const conn = made(imapConnector, viewOver(true));
+    expect(isDraftsFolder(await conn.resolveContainer({ role: 'drafts' }))).toBe(true);
+  });
+
+  it('an unlisted name answers what the mail filter says for a hidden one: only the plain names hint', async () => {
+    const conn = made(imapConnector, viewOver(true));
+    for (const name of ['Papierkorb', 'Sent Items', 'Never']) expect((await conn.resolveContainer({ local: packMailboxLocal(name) as LocalId })).roleHints, name).toEqual([]);
+    for (const name of ['Papierkorb', 'Sent Items', 'Never', 'Trash', 'drafts']) {
+      const ref = { local: packMailboxLocal(name) as LocalId };
+      expect(await conn.resolveContainer(ref), name).toEqual(missingContainer('imap', ref));
     }
   });
 });

@@ -8,8 +8,18 @@ import {
 import type { Env } from '../../../src/core/env';
 import { BridgeError, type ErrorCode } from '../../../src/core/errors';
 import type { ByteTransport } from '../../../src/core/transport';
+import { ICLOUD_PANEL_LOGIN, type PasswordOwner, type ProviderEndpoints } from '../../../src/core/provider-endpoints';
+import { accountPasswordRefOf, sealAccountPassword } from '../../../src/core/secrets';
+import { linkedEnvFor } from '../../fakes/fake-linked';
+import { FakeState } from '../../fakes/fake-state';
 import { ScriptedConnector } from '../../fakes/scripted-transport';
 import { noNetworkConnect, noNetworkFetch, TEST_PASSWORD, testEnv } from '../../fakes/test-deps';
+
+declare global {
+  interface ImportMeta {
+    glob(pattern: string, options: { query: '?raw'; import: 'default'; eager: true }): Record<string, string>;
+  }
+}
 
 async function caught(fn: () => unknown): Promise<unknown> {
   try {
@@ -480,5 +490,154 @@ describe('openTcp', () => {
     expect(Date.now() - t0).toBeLessThan(2_000);
     expect(made.length).toBeGreaterThanOrEqual(1);
     for (const m of made) expect(m.closedCount).toBe(1);
+  });
+});
+
+// =====================================================================================================================
+// S5a: a login object decides host AND password (rules R1 to R5 and R12)
+
+const PROVIDER_PW = 'fake-provider-pw-do-not-log-1';
+const provider = (over: Partial<ProviderEndpoints> = {}, account = 'fastmail'): PasswordOwner => ({
+  account,
+  endpoints: {
+    kind: 'standard', user: 'alice@example.org', smtpUser: null,
+    mail: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 465 },
+    calendar: { root: 'https://dav.example.net/', hosts: ['dav2.example.net'] },
+    contacts: { root: 'https://cards.example.net/book/', hosts: [] }, ...over,
+  },
+});
+
+/** An egress whose secrets broker reaches `state`, which holds `password` sealed for `sealedFor`. */
+async function loginEgress(fetchImpl: typeof fetch, o: { sealedFor?: PasswordOwner; password?: string; env?: Partial<Env>; connect?: ConnectFn } = {}):
+Promise<{ e: Egress; state: FakeState }> {
+  const state = new FakeState();
+  const env = testEnv({ ...linkedEnvFor(state), ...o.env });
+  if (o.sealedFor !== undefined) {
+    await state.secretPut(await accountPasswordRefOf(o.sealedFor), await sealAccountPassword(env, o.password ?? PROVIDER_PW, o.sealedFor));
+  }
+  state.calls.length = 0;
+  return { e: createEgress(env, parseConfig(env), { fetch: fetchImpl, connect: o.connect ?? noNetworkConnect }), state };
+}
+const basicOf = (user: string, pw: string): string => `Basic ${btoa(`${user}:${pw}`)}`;
+
+describe('openTcp with a login (R1, R2, R4)', () => {
+  it('opens exactly the account\'s own servers, on 993 and 465 with TLS from the start or 587 for STARTTLS', async () => {
+    const c = new ScriptedConnector([[], [], []]);
+    const { e } = await loginEgress(noNetworkFetch, { connect: c.connect });
+    await e.openTcp('imap', 1_000, provider());
+    await e.openTcp('smtp', 1_000, provider());
+    await e.openTcp('smtp', 1_000, provider({ mail: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 587 } }));
+    expect(c.calls).toEqual([
+      { hostname: 'mail.example.org', port: 993, secureTransport: 'on' },
+      { hostname: 'smtp.example.org', port: 465, secureTransport: 'on' },
+      { hostname: 'smtp.example.org', port: 587, secureTransport: 'starttls' },
+    ]);
+  });
+
+  it('an Apple Account, the panel\'s iCloud login and no login at all: iCloud\'s pinned servers, whatever the object says', async () => {
+    const c = new ScriptedConnector([[], [], [], [], [], []]);
+    const { e } = await loginEgress(noNetworkFetch, { connect: c.connect });
+    const second = provider({ kind: 'icloud', mail: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 465 } }, 'second');
+    for (const login of [undefined, ICLOUD_PANEL_LOGIN, second]) {
+      if (login === undefined) {
+        await e.openTcp('imap', 1_000);
+        await e.openTcp('smtp', 1_000);
+      } else {
+        await e.openTcp('imap', 1_000, login);
+        await e.openTcp('smtp', 1_000, login);
+      }
+    }
+    expect(c.calls).toEqual([0, 1, 2].flatMap(() => [{ ...TCP_TARGETS.imap }, { ...TCP_TARGETS.smtp }]));
+  });
+
+  it('refuses, before any socket, a host that may not be a provider, another port, and an object that is no login', async () => {
+    const c = new ScriptedConnector([]);
+    const { e } = await loginEgress(noNetworkFetch, { connect: c.connect });
+    const mail = (imapHost: string, smtpPort: number = 465): PasswordOwner =>
+      provider({ mail: { imapHost, smtpHost: imapHost, smtpPort: smtpPort as 465 } });
+    // bridge.test is this deployment's own host name.
+    for (const h of ['127.0.0.1', '0x7f.1', 'localhost', 'a.local', 'x.internal', 'bridge.test', 'a.bridge.test', 'x.workers.dev', 'mail.example.org:25', 'u@mail.example.org',
+      'imap.mail.me.com', 'p42-caldav.icloud.com', 'graph.microsoft.com', 'gmail.googleapis.com', 'xn--mail-9na.example.org', 'MAIL.example.org', '', 'mail']) {
+      expectBridge(await caught(() => e.openTcp('imap', 1_000, mail(h))), 'internal');
+      expectBridge(await caught(() => e.openTcp('smtp', 1_000, mail(h))), 'internal');
+    }
+    for (const port of [25, 143, 993, 2525, 0]) expectBridge(await caught(() => e.openTcp('smtp', 1_000, mail('smtp.example.org', port))), 'internal');
+    for (const bad of [null, {}, 'mail.example.org', { account: 'x', endpoints: null }, { account: 'x', endpoints: { kind: 'other' } }]) {
+      expectBridge(await caught(() => e.openTcp('imap', 1_000, bad as unknown as PasswordOwner)), 'internal');
+    }
+    expectBridge(await caught(() => e.openTcp('imap', 1_000, provider({ mail: null }))), 'internal');
+    expect(c.calls).toEqual([]);
+  });
+
+  it('STARTTLS is asked for without options: the runtime then checks the certificate against the host connect() was given', () => {
+    // Cloudflare documents startTls({ expectedServerHostname }) as not supported, and the runtime has a switch that makes it throw.
+    const src = Object.values(import.meta.glob('/src/core/egress.ts', { query: '?raw', import: 'default', eager: true }))[0]!;
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '');
+    expect(code.match(/socket\.startTls\([^)]*\)/g)).toEqual(['socket.startTls()']);
+    expect(code).not.toContain('expectedServerHostname');
+  });
+});
+
+describe('davFetch with a login (R1, R3, R4, R12)', () => {
+  it('sends the account\'s own user and password to its own hosts of that service, and reads the password once per request object', async () => {
+    const r = recorder(() => ok207());
+    const login = provider();
+    const { e, state } = await loginEgress(r.fetch, { sealedFor: login });
+    for (const url of ['https://dav.example.net/cal/', 'https://dav2.example.net/x/', 'https://dav.example.net:443/y/']) await e.davFetch(req(url, { login }));
+    await e.davFetch(req('https://cards.example.net/book/', { login, service: 'carddav' }));
+    expect(r.calls.map((c) => c.headers.get('authorization'))).toEqual(Array(4).fill(basicOf('alice@example.org', PROVIDER_PW)));
+    expect(state.callCount('secretGet')).toBe(1);
+  });
+
+  it('refuses any other host, port, scheme or service before the password is read, and without a request', async () => {
+    const login = provider();
+    const { e, state } = await loginEgress(noNetworkFetch, { sealedFor: login });
+    for (const url of ['https://caldav.icloud.com/', 'https://evil.example/', 'https://dav.example.net.evil.example/', 'https://xdav.example.net/',
+      'https://cards.example.net/book/', 'https://mail.example.org/', 'http://dav.example.net/', 'https://dav.example.net:8443/', 'https://u:p@dav.example.net/']) {
+      expectBridge(await caught(() => e.davFetch(req(url, { login }))), 'internal');
+    }
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login, service: 'carddav' }))), 'internal');
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login: provider({ calendar: null }) }))), 'internal');
+    // A stored host that may not be a provider's is refused again here (this deployment's own name; Apple's for a standard account).
+    for (const h of ['bridge.test', 'caldav.icloud.com', '127.0.0.1']) {
+      const own = provider({ calendar: { root: `https://${h}/`, hosts: [h] } });
+      expectBridge(await caught(() => e.davFetch(req(`https://${h}/`, { login: own }))), 'internal');
+    }
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login: null as unknown as PasswordOwner }))), 'internal');
+    expect(state.callCount('secretGet')).toBe(0);
+  });
+
+  it('a password sealed for other servers, another user or another account does not open: disabled, nothing sent', async () => {
+    const login = provider();
+    for (const other of [
+      provider({ calendar: { root: 'https://old.example.net/', hosts: [] } }), provider({ user: 'bob@example.org' }), provider({}, 'other'),
+      provider({ mail: { imapHost: 'mail.example.org', smtpHost: 'smtp.example.org', smtpPort: 587 } }),
+    ]) {
+      const { e } = await loginEgress(noNetworkFetch, { sealedFor: other });
+      expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login }))), 'disabled', 'account_password_missing');
+    }
+    const { e } = await loginEgress(noNetworkFetch);
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login }))), 'disabled', 'account_password_missing');
+  });
+
+  it('the panel\'s iCloud password: iCloud\'s hosts, the deployment\'s user name, and never the Worker secret instead', async () => {
+    const r = recorder(() => ok207());
+    const set = await loginEgress(r.fetch, { sealedFor: ICLOUD_PANEL_LOGIN, password: 'fake-panel-icloud-pw' });
+    await set.e.davFetch(req('https://p42-caldav.icloud.com/1/', { login: ICLOUD_PANEL_LOGIN }));
+    await set.e.davFetch(req('https://p42-caldav.icloud.com/1/'));
+    expect(r.calls.map((c) => c.headers.get('authorization'))).toEqual([basicOf('owner@example.com', 'fake-panel-icloud-pw'), EXPECTED_AUTH]);
+    const { e } = await loginEgress(noNetworkFetch);
+    expectBridge(await caught(() => e.davFetch(req('https://caldav.icloud.com/', { login: ICLOUD_PANEL_LOGIN }))), 'disabled', 'account_password_missing');
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login: ICLOUD_PANEL_LOGIN }))), 'internal');
+  });
+
+  it('a state failure is refused and not kept: the next request reads again', async () => {
+    const r = recorder(() => ok207());
+    const login = provider();
+    const { e, state } = await loginEgress(r.fetch, { sealedFor: login });
+    state.failNext('secretGet', 1);
+    expectBridge(await caught(() => e.davFetch(req('https://dav.example.net/', { login }))), 'internal', 'state_unavailable');
+    expect((await e.davFetch(req('https://dav.example.net/', { login }))).status).toBe(207);
+    expect(r.calls).toHaveLength(1);
   });
 });

@@ -180,6 +180,24 @@ describe('CONNECTOR_SAFE_PROTOCOLS (computed from the real tree and pinned)', ()
     expect(protocolClosureReasons(FILES).get('src/protocols/smtp/client')).toEqual(['is the SMTP client or a session module']);
   });
 
+  it('S5a: core/provider-endpoints is in the base only as long as it stays pure: one value import (core/crypto), no env, network, state or secret', () => {
+    const F = 'src/core/provider-endpoints.ts';
+    const s = stripSource(FILES.get(F)!);
+    const problems = (src: string): string[] => {
+      const t = stripSource(src);
+      const imports = moduleRefsOf(t).filter((r) => !r.typeOnly).map((r) => (r.spec === null ? null : resolveSpec(F, r.spec)));
+      const named = [...t.code.matchAll(/(?<![\w$])(env|Env|fetch|connect|getState|stateCall|globalThis|loginPassword|accountLogin|accountBasic|accountFingerprint|appClientSecret|webToolKey|secretGet|secretFingerprint|secretPresent|sealAccountPassword)(?![\w$])/g)];
+      return [...imports.filter((i) => i !== 'src/core/crypto').map((i) => `imports ${i}`), ...named.map((m) => `names ${m[1]}`)];
+    };
+    expect(problems(FILES.get(F)!)).toEqual([]);
+    expect(moduleRefsOf(s).map((r) => r.spec)).toEqual(['./crypto']);
+    // The pin has teeth.
+    for (const extra of ["import { x } from './secrets';", "import './env';", 'const a = env.APPLE_APP_PASSWORD;', 'void fetch(u);', 'void connect(a);',
+      'void accountLogin(e, o);', "const m = await import('./state');"]) {
+      expect(problems(`${FILES.get(F)!}\n${extra}\n`), extra).not.toEqual([]);
+    }
+  });
+
   it('the base is real: every BASE_CORE module exists, imports only base modules and base packages, and reaches no excluded module', () => {
     for (const f of BASE_CORE) {
       expect(FILES.has(f), f).toBe(true);
@@ -2762,10 +2780,12 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/connectors/caldav/manifest': ['caldav'],
     'value src/gateway/kit': ['BridgeError', 'defineConnector'],
     'value src/protocols/dav/caldav': [
-      'CALENDAR_CONTENT_TYPE', 'CALENDAR_PROPFIND_BODY', 'GETETAG_BODY', 'calendarQueryBody', 'davText', 'etagFromHeader', 'ifMatchValue',
+      // S5a: the generic connector's PROPFIND that also asks each calendar's owner, and the iCloud origin check it now shares
+      // with the preset (both pure).
+      'CALENDAR_CONTENT_TYPE', 'CALENDAR_OWNER_PROPFIND_BODY', 'CALENDAR_PROPFIND_BODY', 'GETETAG_BODY', 'calendarQueryBody', 'davText', 'etagFromHeader', 'ifMatchValue',
       'parentCollection', 'toCalendarEntry',
     ],
-    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
+    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'isIcloudDavOrigin', 'multistatusCounted', 'withHomeVia'],
     'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
     'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
   },
@@ -2773,7 +2793,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
   // and path checks, and the home discovery with its cache key (davText, etagFromHeader and ifMatchValue are the CalDAV
   // module's pure text helpers); none builds a client result (the contacts category does).
   'src/connectors/carddav/index.ts': {
-    'type src/categories/contacts/dto': ['CardBatchDto', 'CardCreatedDto', 'CardEtagDto', 'CardListingDto', 'ContactsConnector'],
+    'type src/categories/contacts/dto': ['CardBatchDto', 'CardBookListDto', 'CardCreatedDto', 'CardEtagDto', 'CardListingDto', 'ContactsConnector'],
     'type src/gateway/contract': ['ConnectorHandles', 'ConnectorImpl', 'ContactsCapability', 'HttpResponse'],
     'type src/protocols/dav/connector-io': ['DavHome', 'DavPort', 'DavPreset'],
     'type src/protocols/dav/multistatus': ['DavResponse'],
@@ -2781,7 +2801,10 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/gateway/kit': ['BridgeError', 'defineConnector'],
     'value src/protocols/dav/caldav': ['davText', 'etagFromHeader', 'ifMatchValue'],
     'value src/protocols/dav/carddav': ['ETAG_BODY', 'LISTING_BODY', 'VCARD_CONTENT_TYPE', 'isCardListed', 'multigetBody'],
-    'value src/protocols/dav/connector-io': ['DAV_HOME_TTL_SEC', 'davHomeCacheKey', 'discoverHomeVia', 'multistatusCounted', 'withHomeVia'],
+    // S5a: the address books of the home (a listing through the port, as discovery) and the iCloud origin check.
+    'value src/protocols/dav/connector-io': [
+      'DAV_HOME_TTL_SEC', 'addressBooksVia', 'davHomeCacheKey', 'discoverHomeVia', 'isIcloudDavOrigin', 'multistatusCounted', 'withHomeVia',
+    ],
     'value src/protocols/dav/href': ['isValidPath', 'pathFromHref', 'resolveResourcePath', 'splitAbsoluteHref'],
     'value src/protocols/dav/multistatus': ['getetagOf', 'propOk'],
   },
@@ -2868,7 +2891,8 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
     'value src/connectors/imap/manifest': ['imap as imapDecl'],
     'value src/gateway/kit': ['BridgeError', 'KIT_LIMITS', 'asLocal', 'defineConnector'],
     'value src/protocols/imap/client': ['internalDateToIso', 'toMailFlags'],
-    'value src/protocols/imap/folders': ['isInbox', 'isSelectable', 'roleOf', 'sameFolder'],
+    // S5a: the wider folder-name table of the generic connector and the flags that mark a combined folder (both pure).
+    'value src/protocols/imap/folders': ['isInbox', 'isSelectable', 'isViewFlagged', 'roleOf', 'sameFolder', 'wideNameRole'],
     'value src/protocols/imap/local-id': [
       'packImapPosition', 'packMailboxLocal', 'packMessageLocal', 'unpackImapPosition', 'unpackMailboxLocal', 'unpackMessageLocal',
     ],

@@ -1,6 +1,6 @@
 // The settings store (Run 2, S2): the only module that writes the settings document (settingsApply) and the sealed panel
-// secrets (secretPut, secretDelete), and that seals a panel-entered secret (sealPanelSecret, and for a web tool's key
-// sealWebToolKey).
+// secrets (secretPut, secretDelete), and that seals a panel-entered secret (sealPanelSecret, for a web tool's key
+// sealWebToolKey, and for the password of a provider account or of iCloud sealAccountPassword).
 //
 // loadSettings, once per /mcp request (src/mcp/handler.ts) and on the owner pages:
 //  - PANEL_SETTINGS=off → {rev: -1, doc: null, source: 'off'}: deployment values only, no panel accounts (break-glass).
@@ -19,7 +19,8 @@
 //
 // applyChange, in order: (1) re-plan the edit from a fresh loadSettings, a different hash or base is a conflict; (2) a
 // widening change needs the passkey step-up bound to that hash (verifyStepUp); (3) each secret: sealPanelSecret (a web tool's
-// key: sealWebToolKey, bound to the tool's id and host) then secretPut; (4) settingsApply (compare-and-set on the base
+// key: sealWebToolKey, bound to the tool's id and host; an account's password: sealAccountPassword, bound to the account and all
+// its servers and user names) then secretPut; (4) settingsApply (compare-and-set on the base
 // revision); (5) one owner log line with the revision, the direction and the changed paths (never a value). secretPut has no compare-and-set and is not atomic with settingsApply:
 // a lost compare-and-set after (3) answers `conflict`. The secret then sits under its name: the same name is the secret the
 // owner just confirmed with the passkey, now in use (the conflict then says `secretWritten: true`, and the panel says so);
@@ -30,10 +31,12 @@ import { verifyStepUp, type StepUpProof } from '../auth/stepup';
 import { baseConfigOf, parsePanelSettings } from '../core/config';
 import type { AppDeps } from '../core/context';
 import { BridgeError } from '../core/errors';
-import { appSecretAad, sealPanelSecret, sealWebToolKey } from '../core/secrets';
+import { ICLOUD_PANEL_LOGIN, type PasswordOwner } from '../core/provider-endpoints';
+import { accountPasswordRefOf, appSecretAad, sealAccountPassword, sealPanelSecret, sealWebToolKey } from '../core/secrets';
 import { stateCall, type SealedSecretInfo, type SettingsRevision } from '../core/state';
 import { ALL_SECTION_NAMES, EMPTY_VIEW, canonicalJson, type PanelDoc, type SettingsProblem, type SettingsSnapshot } from './doc';
 import { planChange, type PlannedChange } from './plan';
+import { PROVIDERS_MIN_READER, providerItemsShape, providerOwner, providerProblem, type ProviderAccountDef } from './provider-doc';
 import { failClosedFor, isPlainObject, parseApps, parseStoredDoc, type ValidatedDoc } from './validate';
 import { WEB_MIN_READER, webItemsShape } from './web-doc';
 
@@ -198,12 +201,41 @@ function webKeyOwners(doc: PanelDoc | null): Map<string, { id: string; host: str
   return out;
 }
 
-/** Seals one secret of a planned change for its owner in `next`: a web tool's key (`tool:`) or an app's client secret. */
+/**
+ * Every password reference the stored provider accounts of `doc` hold, dropped accounts included, and iCloud's, each with the
+ * login object it belongs to (null for an account that is not valid: its password is kept, and nothing can be sealed for it);
+ * empty when there is no providers section, null when it cannot be read.
+ */
+function passwordOwners(doc: PanelDoc | null): Map<string, PasswordOwner | null> | null {
+  const out = new Map<string, PasswordOwner | null>();
+  if (doc === null || !Object.hasOwn(doc.sections, 'providers')) return out;
+  const sec: unknown = doc.sections.providers;
+  const items = isPlainObject(sec) && sec.minReader === PROVIDERS_MIN_READER ? providerItemsShape(sec.items) : null;
+  if (items === null) return null;
+  for (const id of Object.keys(items.accounts)) {
+    const e = items.accounts[id];
+    if (!isPlainObject(e) || typeof e.passwordRef !== 'string') continue;
+    // The account the reference names wins over a bad entry that holds the same one.
+    if (out.has(e.passwordRef) && !e.passwordRef.startsWith(`acct:${id}:`)) continue;
+    out.set(e.passwordRef, providerProblem(e, '') === null ? providerOwner(id, e as unknown as ProviderAccountDef) : null);
+  }
+  if (items.icloudPassword !== null) out.set(items.icloudPassword.ref, ICLOUD_PANEL_LOGIN);
+  return out;
+}
+
+/** Seals one secret of a planned change for its owner in `next`: a web tool's key (`tool:`), the password of a provider account
+ *  or of iCloud (`acct:`) or an app's client secret. */
 async function sealFor(deps: AppDeps, next: PanelDoc, s: { name: string; plain: string }): Promise<string> {
   if (s.name.startsWith('tool:')) {
     const tool = webKeyOwners(next)?.get(s.name);
     if (tool === undefined) throw new BridgeError('internal', { reason: 'settings_secret_tool_missing' });
     return sealWebToolKey(deps.env, s.plain, tool);
+  }
+  if (s.name.startsWith('acct:')) {
+    const owner = passwordOwners(next)?.get(s.name) ?? null;
+    // The name is computed again from the servers it is sealed for, so a password is never stored under another account's name.
+    if (owner === null || (await accountPasswordRefOf(owner)) !== s.name) throw new BridgeError('internal', { reason: 'settings_secret_account_missing' });
+    return sealAccountPassword(deps.env, s.plain, owner);
   }
   const app = appOfSecret(next, s.name);
   if (app === null) throw new BridgeError('internal', { reason: 'settings_secret_app_missing' });
@@ -213,8 +245,8 @@ async function sealFor(deps: AppDeps, next: PanelDoc, s: { name: string; plain: 
 /**
  * Applies a planned change (see the header). `p` is what the owner confirmed; it is re-planned from fresh state and must
  * hash the same. Throws only for a sealing or state failure before anything is applied (a secret may then be orphaned).
- * A conflict after a secretPut that REPLACED a secret an app or a web tool of the current head uses (the same name: a new
- * client secret for an unchanged client id, a new key for an unchanged host) carries `secretWritten: true`: that new secret
+ * A conflict after a secretPut that REPLACED a secret an app, a web tool or an account of the current head uses (the same name: a new
+ * client secret for an unchanged client id, a new key for an unchanged host, a new password for unchanged servers) carries `secretWritten: true`: that new secret
  * is stored and in use, although the rest of the change was not saved.
  */
 export async function applyChange(deps: AppDeps, p: PlannedChange, proof: StepUpProof | null, session: OwnerSession):
@@ -231,8 +263,10 @@ export async function applyChange(deps: AppDeps, p: PlannedChange, proof: StepUp
     if (!(await verifyStepUp(deps, session, again.hash, proof))) return { refused: 'stepup_invalid' };
   }
 
-  // The secret names an app or a web tool of the current head already uses: a put under one of them replaces a live secret.
-  const live = new Set([...Object.values(fresh.view.apps ?? {}).map((a) => a.secretRef as string), ...(webKeyOwners(fresh.doc)?.keys() ?? [])]);
+  // The secret names an app, a web tool or an account of the current head already uses: a put under one of them replaces a live
+  // secret.
+  const live = new Set([...Object.values(fresh.view.apps ?? {}).map((a) => a.secretRef as string), ...(webKeyOwners(fresh.doc)?.keys() ?? []),
+    ...(passwordOwners(fresh.doc)?.keys() ?? [])]);
   let liveReplaced = false;
   for (const s of again.secretPuts) {
     const sealed = await sealFor(deps, again.next, s);
@@ -257,8 +291,10 @@ export async function applyChange(deps: AppDeps, p: PlannedChange, proof: StepUp
 }
 
 /**
- * The `app:` secrets no app of `doc` references and the `tool:` keys no stored web tool does, dropped entries included (the
- * panel shows them; forgetUnusedSecrets deletes them). Conservative: no `tool:` key when the web section cannot be read, and
+ * The `app:` secrets no app of `doc` references, the `tool:` keys no stored web tool does and the `acct:` passwords no stored
+ * provider account (nor iCloud's panel password) does, dropped entries included (the
+ * panel shows them; forgetUnusedSecrets deletes them). Conservative: no `tool:` key when the web section cannot be read, no
+ * `acct:` password when the providers section cannot be read, and
  * none when `doc` is null or its apps section cannot be read, so a secret that might be in use is never listed.
  */
 export function unusedSecretNames(secrets: readonly SealedSecretInfo[], doc: PanelDoc | null): string[] {
@@ -272,13 +308,16 @@ export function unusedSecretNames(secrets: readonly SealedSecretInfo[], doc: Pan
     for (const app of Object.values(apps)) used.add(app.secretRef);
   }
   const keys = webKeyOwners(doc);
+  const passwords = passwordOwners(doc);
   const unused = (name: string): boolean =>
-    (name.startsWith('app:') ? !used.has(name) : name.startsWith('tool:') && keys !== null && !keys.has(name));
+    (name.startsWith('app:') ? !used.has(name)
+      : name.startsWith('tool:') ? keys !== null && !keys.has(name)
+        : name.startsWith('acct:') && passwords !== null && !passwords.has(name));
   return secrets.filter((s) => typeof s.name === 'string' && unused(s.name)).map((s) => s.name);
 }
 
 /**
- * The panel's "forget unused secrets": deletes each `app:` or `tool:` secret the head document does not reference and that was put
+ * The panel's "forget unused secrets": deletes each `app:`, `tool:` or `acct:` secret the head document does not reference and that was put
  * before the head was written (a secret put after it may belong to an apply still in flight). Returns how many.
  */
 export async function forgetUnusedSecrets(deps: AppDeps): Promise<{ deleted: number }> {

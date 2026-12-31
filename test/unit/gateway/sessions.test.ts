@@ -13,7 +13,10 @@ import { BridgeError } from '../../../src/core/errors';
 import { encodeMessageId } from '../../../src/core/ids';
 import { LIMITS } from '../../../src/core/limits';
 import type { BridgeStateApi } from '../../../src/core/state';
-import { icloudSessionAccount, type SessionAccount } from '../../../src/gateway/accounts';
+import { accountDeps, icloudSessionAccount, sessionAccountOf, type SessionAccount } from '../../../src/gateway/accounts';
+import {
+  createProviderWorld, MAIL_HOST, PANEL_ICLOUD_PASSWORD, PROVIDER_PASSWORD, providerBox, providerDef, providerSeed, type ProviderWorld,
+} from '../../fakes/fake-providers';
 import { submitSmtp } from '../../../src/gateway/send';
 import { FOLDER_CACHE_TTL_SEC, withImapSession } from '../../../src/gateway/sessions/imap';
 import { createIcloudMailEntry as createMailService } from '../../../src/categories/mail/entry';
@@ -39,6 +42,13 @@ const MSG = 'From: a@example.org\r\nTo: b@example.org\r\nSubject: hi\r\nMessage-
 /** sha256('fp1:' + password)[0:16], computed here independently of the code under test. */
 async function fp1(password: string): Promise<string> {
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`fp1:${password}`)));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+/** A password stored on the panel: sha256('fp2:' + its SEALED text)[0:16], never anything computed from the password. */
+async function fp2(s: FakeState, ref: string): Promise<string> {
+  const sealed = s.sealedSecrets.get(ref)!.sealed;
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`fp2:${sealed}`)));
   return [...d].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }
 
@@ -632,5 +642,105 @@ describe('D4c-mail-1: the deep-frozen folder view', () => {
       expect(await s.imap.resolveFolder('Notes', 'folder')).toBe('Notes');
     });
     expect(h.state.calls.filter((c) => c.method === 'cacheGet')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5a: sessions whose login is a PasswordOwner (an account at another provider, or iCloud with its password on the panel)
+
+describe('S5a: a session signs in at the servers and with the password of ONE login object (R3, R4, R11)', () => {
+  const sess = (w: ProviderWorld, id: string): SessionAccount => sessionAccountOf(w.deps, id)!;
+  const ownDeps = (w: ProviderWorld, id: string) => accountDeps(w.deps, id);
+
+  it('its own server and password; the breaker, quota, lease and cache keys are the account\'s; two leases, twenty logins', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }] });
+    const roles = await withImapSession(ownDeps(w, 'fastmail'), w.sctx, sess(w, 'fastmail'), 'read', async (s) => (await s.folders()).roles);
+    expect(roles).toEqual({ inbox: 'INBOX', sent: 'Sent', drafts: 'Drafts', trash: 'Trash', junk: 'Spam', archive: 'Archive' });
+    expect(w.connects).toEqual([{ hostname: MAIL_HOST, port: 993, secureTransport: 'on' }]);
+    expect(w.at('fastmail').imap.logins).toEqual([{ user: 'alice@example.org', ok: true }]);
+    const fp = await fp2(w.state, w.at('fastmail').def.passwordRef);
+    const put = w.state.calls.find((c) => c.method === 'cachePut')!.args[1] as string;
+    expect(calls(w.state)).toEqual([
+      `secretGet ${JSON.stringify([w.at('fastmail').def.passwordRef])}`,
+      `checkCircuitFor ${JSON.stringify(['fastmail', fp])}`,
+      `consumeQuota ${JSON.stringify(['imap-logins@a:fastmail', 1, 20, 'minute'])}`,
+      `acquireLease ${JSON.stringify(['imap@fastmail', '<holder>', LIMITS.imapLeaseTtlMs, 2])}`,
+      `noteAuthFor ${JSON.stringify(['fastmail', 'ok', fp])}`,
+      `cacheGet ${JSON.stringify(['c:fastmail:mail:folders'])}`,
+      `cachePut ${JSON.stringify(['c:fastmail:mail:folders', put, FOLDER_CACHE_TTL_SEC])}`,
+      `releaseLease ${JSON.stringify(['imap@fastmail', '<holder>'])}`,
+    ]);
+  });
+
+  it('the generic connector\'s accounts use the wider folder names, an Apple Account and iCloud do not; the owner\'s choice wins', async () => {
+    const seed = providerSeed({ mailboxes: [providerBox('INBOX', 1), providerBox('Sent Items', 2), providerBox('Entwürfe', 3), providerBox('Keep', 4)] });
+    const rolesOf = async (w: ProviderWorld, id: string) => withImapSession(ownDeps(w, id), w.sctx, sess(w, id), 'read', async (s) => (await s.folders()).roles);
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', seed, def: { mail: { ...providerDef().mail!, folders: { archive: 'Keep', junk: 'Gone' } } } }], icloud: { seed, password: PW } });
+    expect(await rolesOf(w, 'fastmail')).toEqual({ inbox: 'INBOX', sent: 'Sent Items', drafts: 'Entwürfe', trash: null, junk: null, archive: 'Keep' });
+    expect(await rolesOf(w, 'icloud')).toMatchObject({ sent: null, drafts: null });
+  });
+
+  it('no stored password, or one sealed for other servers: disabled{account_password_missing}, no breaker, lease, login or socket; nothing falls back', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', password: null }] });
+    expect(await caught(withImapSession(ownDeps(w, 'fastmail'), w.sctx, sess(w, 'fastmail'), 'read', okWork))).toMatchObject({ code: 'disabled', detail: { reason: 'account_password_missing' } });
+    expect(w.state.calls.map((c) => c.method)).toEqual(['secretGet']);
+    expect(w.connects).toEqual([]);
+
+    // The same id and reference name, but the value was sealed for another server.
+    const other = await createProviderWorld({ accounts: [{ id: 'fastmail', def: { mail: { ...providerDef().mail!, imapHost: 'old.example.org' } } }] });
+    const sealed = await other.state.secretGet(other.at('fastmail').def.passwordRef);
+    await w.state.secretPut(w.at('fastmail').def.passwordRef, sealed!.sealed);
+    expect(await caught(withImapSession(ownDeps(w, 'fastmail'), w.sctx, sess(w, 'fastmail'), 'read', okWork))).toMatchObject({ code: 'disabled', detail: { reason: 'account_password_missing' } });
+    expect(w.connects).toEqual([]);
+  });
+
+  it('three refused passwords open this account\'s breaker alone; a new password closes it by itself', async () => {
+    const state = new FakeState();
+    const two = { address: 'o@example.org', user: 'o@example.org', mail: { ...providerDef().mail!, imapHost: 'imap.other.example', smtpHost: 'smtp.other.example' } };
+    const wrong = await createProviderWorld({ state, accounts: [{ id: 'fastmail', password: 'wrong-password', serverPassword: PROVIDER_PASSWORD }, { id: 'other', def: two }] });
+    const go = (w: ProviderWorld, id: string) => withImapSession(ownDeps(w, id), w.sctx, sess(w, id), 'read', okWork);
+    for (let i = 0; i < 3; i++) expect((await caught(go(wrong, 'fastmail'))).code).toBe('upstream_auth_failed');
+    expect((await caught(go(wrong, 'fastmail'))).code).toBe('circuit_open');
+    expect(wrong.connects).toHaveLength(3);
+    expect(await go(wrong, 'other')).toBe('done');
+    expect(state.circuit.open).toBe(false);
+    const fixed = await createProviderWorld({ state, accounts: [{ id: 'fastmail' }] });
+    expect(await go(fixed, 'fastmail')).toBe('done');
+  });
+
+  it('a server without AUTH=PLAIN: unsupported{auth_plain_missing}, no credential sent, the breaker untouched', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail' }] });
+    w.at('fastmail').imap.setGreeting('* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=LOGIN AUTH=CRAM-MD5 LOGINDISABLED] ready');
+    expect(await caught(withImapSession(ownDeps(w, 'fastmail'), w.sctx, sess(w, 'fastmail'), 'read', okWork))).toMatchObject({ code: 'unsupported', detail: { reason: 'auth_plain_missing' } });
+    expect(w.at('fastmail').imap.sent('AUTHENTICATE')).toEqual([]);
+    expect(w.state.callCount('noteAuthFor')).toBe(0);
+  });
+
+  it('iCloud: the panel\'s password wins over the Worker secret, works without one, and is never replaced by it', async () => {
+    const seed = providerSeed();
+    for (const env of [{}, { APPLE_APP_PASSWORD: undefined }, { APPLE_APP_PASSWORD: 'the-old-worker-secret' }]) {
+      const w = await createProviderWorld({ accounts: [], env, icloudPassword: PANEL_ICLOUD_PASSWORD, icloud: { seed, password: PANEL_ICLOUD_PASSWORD } });
+      expect(await withImapSession(w.deps, w.sctx, sess(w, 'icloud'), 'read', okWork)).toBe('done');
+      expect(w.connects).toEqual([{ hostname: 'imap.mail.me.com', port: 993, secureTransport: 'on' }]);
+      expect(w.state.calls.map((c) => c.method).slice(0, 4)).toEqual(['secretGet', 'checkCircuitFor', 'consumeQuota', 'acquireLease']);
+      const ref = w.state.calls[0]!.args[0] as string;
+      expect(w.state.calls.find((c) => c.method === 'checkCircuitFor')!.args).toEqual(['icloud', await fp2(w.state, ref)]);
+      expect(w.state.calls.find((c) => c.method === 'consumeQuota')!.args[0]).toBe('imap-logins');
+    }
+    // Stored but unreadable: refused, though the Worker secret would work.
+    const gone = await createProviderWorld({ accounts: [], icloudPassword: null, icloud: { seed, password: PW } });
+    expect(await caught(withImapSession(gone.deps, gone.sctx, sess(gone, 'icloud'), 'read', okWork))).toMatchObject({ code: 'disabled', detail: { reason: 'account_password_missing' } });
+    expect(gone.connects).toEqual([]);
+    // Taken back: the Worker secret again, and no sealed value is read.
+    const back = await createProviderWorld({ accounts: [], icloud: { seed, password: PW } });
+    expect(await withImapSession(back.deps, back.sctx, sess(back, 'icloud'), 'read', okWork)).toBe('done');
+    expect(back.state.callCount('secretGet')).toBe(0);
+  });
+
+  it('no password in any log line or error', async () => {
+    const w = await createProviderWorld({ accounts: [{ id: 'fastmail', serverPassword: 'another one' }] });
+    const e = await caught(withImapSession(ownDeps(w, 'fastmail'), w.sctx, sess(w, 'fastmail'), 'read', okWork));
+    const text = `${w.logs.join('\n')} ${JSON.stringify(e.detail)} ${e.message} ${String(e.stack)} ${JSON.stringify(sess(w, 'fastmail'))}`;
+    for (const s of [PROVIDER_PASSWORD, btoa(`\0alice@example.org\0${PROVIDER_PASSWORD}`)]) expect(text).not.toContain(s);
   });
 });

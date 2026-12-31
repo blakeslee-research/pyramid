@@ -6,6 +6,9 @@
 // strong ETags (opt-in `etagStyle` shows them weak where iCloud does), getctag/sync-token per collection, Basic auth checking, injected faults (status codes, network
 // errors before or after the write is applied), redirects, and custom per-route handlers / fixture bodies.
 // Routing ignores the host (both p42-caldav and caldav share one path space); the host is recorded in `requests`.
+// S5a, `layout` (additive; default 'icloud', unchanged): 'nextcloud' and 'radicale' are the path shapes of two other servers
+// (FakeDav.generic): their principal, homes and address book, `/.well-known/caldav|carddav` answering a redirect to the DAV
+// root, home sets as plain paths and {DAV:}owner on every collection.
 import { escapeXml, childNamed, childrenNamed, NS, parseXml, type XmlNode } from '../../src/protocols/dav/xml';
 
 export const FAKE_DSID = '123';
@@ -86,7 +89,12 @@ function parentOf(path: string): string {
   return i <= 0 ? '/' : trimmed.slice(0, i + 1);
 }
 
+/** The path shapes this fake can have. */
+export type FakeDavLayout = 'icloud' | 'nextcloud' | 'radicale';
+
 export interface FakeDavOptions {
+  /** S5a: the server's path shapes; default 'icloud'. */
+  layout?: FakeDavLayout;
   /** Expected Basic credentials; when set, any other Authorization → 401. */
   user?: string; password?: string;
   dsid?: string;
@@ -112,6 +120,7 @@ export class FakeDav {
   readonly nodes = new Map<string, DavNodeState>();
   readonly resources = new Map<string, DavResource>();
   readonly dsid: string;
+  readonly layout: FakeDavLayout;
   readonly calHost: string;
   readonly cardHost: string;
   omitPutEtag: boolean;
@@ -128,8 +137,9 @@ export class FakeDav {
   constructor(opts: FakeDavOptions = {}) {
     this.opts = opts;
     this.dsid = opts.dsid ?? FAKE_DSID;
-    this.calHost = opts.calHost ?? 'p42-caldav.icloud.com';
-    this.cardHost = opts.cardHost ?? 'p42-contacts.icloud.com';
+    this.layout = opts.layout ?? 'icloud';
+    this.calHost = opts.calHost ?? (this.layout === 'icloud' ? 'p42-caldav.icloud.com' : 'dav.example.net');
+    this.cardHost = opts.cardHost ?? (this.layout === 'icloud' ? 'p42-contacts.icloud.com' : 'dav.example.net');
     this.omitPutEtag = opts.omitPutEtag === true;
     this.etagStyle = opts.etagStyle ?? 'strong';
     this.nodes.set('/', { path: '/', kind: 'root', opts: {}, seq: 0, changes: [] });
@@ -149,10 +159,38 @@ export class FakeDav {
     return dav;
   }
 
-  get principalPath(): string { return `/${this.dsid}/principal/`; }
-  get calendarHomePath(): string { return `/${this.dsid}/calendars/`; }
-  get cardHomePath(): string { return `/${this.dsid}/carddavhome/`; }
-  get addressBookPath(): string { return `/${this.dsid}/carddavhome/card/`; }
+  /**
+   * A server of another layout (S5a), with its principal, both homes and one address book (no calendars: addCalendar under
+   * `calendarHomePath`). 'radicale': principal and both homes are `/owner/`. 'nextcloud': under `/remote.php/dav/`.
+   */
+  static generic(layout: 'nextcloud' | 'radicale', opts: FakeDavOptions = {}): FakeDav {
+    const dav = new FakeDav({ ...opts, layout });
+    const principal: DavNodeState = { path: dav.principalPath, kind: 'principal', opts: {}, seq: 0, changes: [] };
+    dav.nodes.set(dav.principalPath, principal);
+    if (dav.davRootPath !== '/') dav.addCollection(dav.davRootPath, {}, 'root');
+    if (dav.calendarHomePath !== dav.principalPath) dav.addCollection(dav.calendarHomePath, { displayname: 'calendars' }, 'home');
+    if (dav.cardHomePath !== dav.principalPath) dav.addCollection(dav.cardHomePath, { displayname: 'addressbooks' }, 'home');
+    dav.addCollection(dav.addressBookPath, { displayname: 'Contacts' }, 'addressbook');
+    dav.redirect({ path: '/.well-known/caldav', to: `https://${dav.calHost}${dav.davRootPath}`, status: 301 });
+    dav.redirect({ path: '/.well-known/carddav', to: `https://${dav.cardHost}${dav.davRootPath}`, status: 301 });
+    return dav;
+  }
+
+  /** The DAV root: where `.well-known` redirects to. */
+  get davRootPath(): string { return this.layout === 'nextcloud' ? '/remote.php/dav/' : '/'; }
+  get principalPath(): string {
+    if (this.layout === 'nextcloud') return '/remote.php/dav/principals/users/owner/';
+    return this.layout === 'radicale' ? '/owner/' : `/${this.dsid}/principal/`;
+  }
+  get calendarHomePath(): string {
+    if (this.layout === 'nextcloud') return '/remote.php/dav/calendars/owner/';
+    return this.layout === 'radicale' ? '/owner/' : `/${this.dsid}/calendars/`;
+  }
+  get cardHomePath(): string {
+    if (this.layout === 'nextcloud') return '/remote.php/dav/addressbooks/users/owner/';
+    return this.layout === 'radicale' ? '/owner/' : `/${this.dsid}/carddavhome/`;
+  }
+  get addressBookPath(): string { return `${this.cardHomePath}${this.layout === 'icloud' ? 'card' : 'contacts'}/`; }
   /** Origins as discovery reports them (default port removed). */
   get calOrigin(): string { return `https://${this.calHost}`; }
   get cardOrigin(): string { return `https://${this.cardHost}`; }
@@ -365,8 +403,8 @@ export class FakeDav {
     const out: Record<string, string | null> = { [D('current-user-principal')]: principal };
     if (node.kind === 'principal') {
       out[D('resourcetype')] = '<d:principal/>';
-      out[C('calendar-home-set')] = hrefXml(`https://${this.calHost}:443${this.calendarHomePath}`);
-      out[CARD('addressbook-home-set')] = hrefXml(`https://${this.cardHost}:443${this.cardHomePath}`);
+      out[C('calendar-home-set')] = hrefXml(this.layout === 'icloud' ? `https://${this.calHost}:443${this.calendarHomePath}` : this.calendarHomePath);
+      out[CARD('addressbook-home-set')] = hrefXml(this.layout === 'icloud' ? `https://${this.cardHost}:443${this.cardHomePath}` : this.cardHomePath);
       out[D('displayname')] = 'owner';
       return out;
     }
@@ -392,6 +430,8 @@ export class FakeDav {
       out[IC('calendar-color')] = o.color === undefined ? null : escapeXml(o.color);
       out[IC('calendar-order')] = o.order === undefined ? null : String(o.order);
     }
+    // S5a: another layout says who owns a collection (a shared one says another principal through `props`).
+    if (this.layout !== 'icloud') out[D('owner')] = principal;
     for (const [k, v] of Object.entries(o.props ?? {})) out[k] = v;
     return out;
   }

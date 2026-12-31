@@ -44,7 +44,8 @@
 // nothing is written). Reads never consult it. No Workers-runtime module is imported (the Node integration tests load
 // this module).
 import type { AppDeps, ServiceContext } from '../../core/context';
-import { secretFingerprint } from '../../core/secrets';
+import { passwordLoginOf } from '../../core/config';
+import { accountFingerprint, secretFingerprint } from '../../core/secrets';
 import { BridgeError } from '../../core/errors';
 import type { GateView } from '../../core/gate';
 import type { EffectivePolicy } from '../../core/policy';
@@ -97,8 +98,17 @@ export function createCalendarEntry(deps: AppDeps, sctx: ServiceContext, account
   // (`icloud`, the default, is today's behaviour exactly).
   const { cfg, state } = deps;
   const log = sctx.log;
+  // S5a: the account's login (another provider's, or iCloud's password set on the panel); undefined: the Worker secret.
+  // The login decides the client's hosts and the request's password; the breaker is fed that password's fingerprint.
+  const login = passwordLoginOf(cfg);
+  const fingerprint = async (): Promise<string> => {
+    if (login === undefined) return secretFingerprint(deps.env, 'APPLE_APP_PASSWORD');
+    const fp = await accountFingerprint(deps.env, login);
+    if (fp === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
+    return fp;
+  };
   const dav = new DavClient({ egress: deps.egress, service: 'caldav',
-    circuit: davCircuitPort(state, account, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
+    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}) });
   const ownerTz = cfg.timeZone;
   /**
    * The calendar binding's effective policy (GATEWAY-DESIGN §8), resolved once per instance. Called by every write

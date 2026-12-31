@@ -34,7 +34,8 @@ export const INTENDED_DIFFERENCES = [
 ] as const;
 type Intended = (typeof INTENDED_DIFFERENCES)[number];
 
-const REST_FAMILIES = ['m365.mail.read', 'gmail.mail.read'] as const;
+/** Families with no deployment switch, on only from the panel: the two REST mail ones and (S5a) those of other providers. */
+const REST_FAMILIES = ['m365.mail.read', 'gmail.mail.read', 'other.mail.read', 'other.calendar.read', 'other.contacts.read'] as const;
 /** The frozen parser's problems that came from the removed variables. */
 const D0_ONLY_PROBLEMS: readonly string[] = [
   'm365_config_invalid', 'm365_client_secret_missing', 'gmail_config_invalid', 'gmail_client_secret_missing', 'linked_token_key_missing',
@@ -73,7 +74,10 @@ function compare(env: Env): { live: Plain; d0: Plain; seen: ReadonlySet<Intended
     outboundAllowlist: typeof e.OUTBOUND_ALLOWLIST === 'string' ? [...d0Full.allowlist] : null,
     writableSharedCalendars: typeof e.CALENDAR_WRITE_SHARED === 'string' ? [...d0Full.calendarWriteShared] : null,
   });
-  live = omit(live, ['linkedTokenKeyStrong', 'legacyCeilings', 'panel']);
+  // S5a: the login of the panel's iCloud password, and the account a scoped Config acts as: neither is set by parsing.
+  expect(liveFull.icloudLogin, 'parseConfig never names a panel password').toBeNull();
+  expect(liveFull.account, 'parseConfig never scopes to an account').toBeNull();
+  live = omit(live, ['linkedTokenKeyStrong', 'legacyCeilings', 'panel', 'icloudLogin', 'account']);
   seen.add('new-fields');
 
   // rest-families: no deployment switch, never on from parseConfig

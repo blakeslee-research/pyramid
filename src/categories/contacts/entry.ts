@@ -48,7 +48,8 @@
 // policy → internal{policy_unavailable}, read-only → disabled{read_only}; nothing is written). Reads never consult it. Every
 // failure leaves as a BridgeError; anything else becomes `internal` (only the constructor name is logged).
 import type { AppDeps, ServiceContext } from '../../core/context';
-import { secretFingerprint } from '../../core/secrets';
+import { passwordLoginOf } from '../../core/config';
+import { accountFingerprint, secretFingerprint } from '../../core/secrets';
 import { BridgeError } from '../../core/errors';
 import { decodeCursor, decodePathId, queryHash, type ContactId } from '../../core/ids';
 import { LIMITS } from '../../core/limits';
@@ -92,14 +93,28 @@ function idArg(v: unknown): { id: ContactId; path: string } {
   return { id: v, path: decodePathId('c1', v) };
 }
 
-export function createContactsEntry(deps: AppDeps, sctx: ServiceContext, account: AccountId = 'icloud'): ContactsService {
+/** S5a: one address book of the account's home, as the owner's connection check lists it. */
+export interface ContactsBook { readonly path: string; readonly name: string; readonly chosen: boolean }
+/** The contacts entry: the service the tools use, and `books()` for the owner's connection check (no tool calls it). */
+export type ContactsEntry = ContactsService & { books(): Promise<readonly ContactsBook[]> };
+
+export function createContactsEntry(deps: AppDeps, sctx: ServiceContext, account: AccountId = 'icloud'): ContactsEntry {
   // D6b stage 2: `account` is the call's target binding: the DAV circuit, the binding's policy and the call spec follow it
   // (`icloud`, the default, is today's behaviour exactly).
   const { state, cfg } = deps;
   const log = sctx.log;
   const cid = sctx.correlationId;
+  // S5a: the account's login (another provider's, or iCloud's password set on the panel); undefined: the Worker secret.
+  // The login decides the client's hosts and the request's password; the breaker is fed that password's fingerprint.
+  const login = passwordLoginOf(cfg);
+  const fingerprint = async (): Promise<string> => {
+    if (login === undefined) return secretFingerprint(deps.env, 'APPLE_APP_PASSWORD');
+    const fp = await accountFingerprint(deps.env, login);
+    if (fp === null) throw new BridgeError('disabled', { reason: 'account_password_missing' });
+    return fp;
+  };
   const dav = new DavClient({ egress: deps.egress, service: 'carddav',
-    circuit: davCircuitPort(state, account, () => secretFingerprint(deps.env, 'APPLE_APP_PASSWORD')), log, sctx });
+    circuit: davCircuitPort(state, account, fingerprint), log, sctx, ...(login !== undefined ? { login } : {}) });
   /** What every operation receives: the clock at the old points. */
   const env: ContactsOpsEnv = Object.freeze({ now: () => deps.now() });
 
@@ -141,6 +156,16 @@ export function createContactsEntry(deps: AppDeps, sctx: ServiceContext, account
   });
 
   return {
+    // S5a: the address books, for the connection check: a read, nothing written. A connector without the method (none
+    // that is registered) answers its one book.
+    books: () => guarded(async (): Promise<readonly ContactsBook[]> => {
+      requireFamily('contacts.read');
+      return runContactsCall(deps, sctx, readSpec('contacts_search'), async (_ctx, conn): Promise<readonly ContactsBook[]> => {
+        if (conn.listBooks === undefined) return [{ path: await conn.book(), name: 'Contacts', chosen: true }];
+        return (await conn.listBooks()).books;
+      });
+    }),
+
     search: (q) => guarded(async (): Promise<Page<ContactSummary>> => {
       requireFamily('contacts.read');
       const o = plain(q, 'query', ['query', 'limit', 'cursor']);

@@ -16,6 +16,7 @@ import type { Json, LocalId } from '../../../src/gateway/contract';
 import { KIT_LIMITS, linkedStatusError } from '../../../src/gateway/kit';
 import { packMailboxLocal, packMessageLocal } from '../../../src/protocols/imap/local-id';
 import { bearerResponse, fakeBearer, type BearerScript, type FakeBearer } from '../../kit/fake-bearer';
+import { providerSeed } from '../../fakes/fake-providers';
 import { fakeHandles } from '../../kit/fake-handles';
 
 const L = (s: string): LocalId => s as LocalId;
@@ -134,6 +135,23 @@ describe('IMAP describe', () => {
       expect((await failure(a.conn.describe!([msg('INBOX', 1)], GET))).code).toBe('upstream_unavailable');
     } finally {
       await a.f.end();
+    }
+  });
+});
+
+describe('S5a: a message listed from a view (a mailbox flagged \\All)', () => {
+  it('its envelope, searched or described, names the view and not the folder that holds it: only the view\'s mark tells the filter', async () => {
+    const f = fakeHandles(imapConnector, { mode: 'read', seed: providerSeed(), settings: SETTINGS });
+    try {
+      const conn = createImapMail(f.handles, { wideNames: true });
+      const all = packMailboxLocal('All Mail') as LocalId;
+      expect((await conn.listContainers()).filter((c) => c.searchFolder === true).map((c) => c.fullName)).toEqual(['All Mail']);
+      const page = MailSearchPageDto.parse(await conn.search({ container: all, includeSnippets: false }, { limit: 10, position: null }));
+      expect(page.items.map((e) => e.containers)).toEqual([[all], [all], [all]]);
+      const described = envelopes(await conn.describe!([L(packMessageLocal('All Mail', 18, 3)!)], GET));
+      expect(described).toEqual([page.items[0]]);
+    } finally {
+      await f.end();
     }
   });
 });

@@ -20,10 +20,12 @@
 // at this module's top level would be read before server.ts has evaluated. The annotations are therefore written out here
 // (the same four hints, in the same order, as READ_ONLY and writeHints there).
 import type { z } from 'zod';
+import type { Family } from '../../core/config';
 import type { ServiceContext } from '../../core/context';
 import type { Contact, ContactFields, ContactsService, ContactSummary, Labeled, PostalAddress } from '../../core/services';
 import type { BridgeAnnotations } from '../../mcp/server';
 import { ContactFieldsZ, ContactsDeleteInput, ContactsGetInput, ContactsSearchInput, ContactsUpsertInput } from '../../mcp/schemas';
+import { accountDeps, isProviderBinding } from '../../gateway/accounts';
 import type { AnyToolSpec, FanoutSpec, SingleSpec, ToolCall } from '../../gateway/tools';
 import { createContactsEntry } from './entry';
 
@@ -63,6 +65,11 @@ function labelOf(call: ToolCall): string {
 const READ_ONLY: BridgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE_DESTRUCTIVE: BridgeAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
 
+/** The families that list a read or a write tool (some one effective): iCloud's, or (S5a) an account at another provider
+ *  with this service; which account may do what is its binding's ops. */
+const READ_FAMILIES: readonly Family[] = ['contacts.read', 'other.contacts.read'];
+const WRITE_FAMILIES: readonly Family[] = ['contacts.write', 'other.contacts.read'];
+
 /** Entries built here for accounts other than icloud, once per source context (building one does no I/O). */
 const OWN_ENTRIES = new WeakMap<ServiceContext, Map<string, ContactsService>>();
 
@@ -81,7 +88,9 @@ function entryFor(call: ToolCall): ContactsService {
   }
   let e = per.get(account);
   if (e === undefined) {
-    e = createContactsEntry(call.deps, call.sctx, account);
+    // S5a: an account at another provider runs over its own Config (address, own addresses, shared calendars, switches).
+    const deps = call.target !== null && isProviderBinding(call.target) ? accountDeps(call.deps, account) : call.deps;
+    e = createContactsEntry(deps, call.sctx, account);
     per.set(account, e);
   }
   return e;
@@ -92,7 +101,7 @@ const search: FanoutSpec<z.output<typeof ContactsSearchInput>, ContactSummary> =
   description: 'Find contacts by name, email, phone or organization (case-insensitive substring). Omit query to list everyone. Covers every contacts account '
     + 'you can use unless narrowed with accounts or tags (call accounts_list to see them); results are ordered by name and each carries its account.',
   category: 'contacts', op: 'read', annotations: READ_ONLY, write: false, input: ContactsSearchInput,
-  idFields: [], outputIds: [{ path: 'id', kind: 'contact' }], legacyFamilies: ['contacts.read'],
+  idFields: [], outputIds: [{ path: 'id', kind: 'contact' }], legacyFamilies: READ_FAMILIES,
   targeting: 'fanout', merge: { key: 'fullName', dir: 'asc', compare: 'collated' },
   page: async (i, call, req) => {
     // The category's own cursor of THIS account (today's `p1.` form, carrying today's query hash); the page size and the
@@ -108,7 +117,7 @@ const get: SingleSpec<z.output<typeof ContactsGetInput>, Contact> = {
   description: 'Full details of one contact. The account is the one the contact id belongs to.',
   category: 'contacts', op: 'read', annotations: READ_ONLY, write: false, input: ContactsGetInput,
   idFields: [{ path: 'id', kind: 'contact' }], outputIds: [{ path: 'id', kind: 'contact' }],
-  legacyFamilies: ['contacts.read'], targeting: 'byId',
+  legacyFamilies: READ_FAMILIES, targeting: 'byId',
   run: (i, call) => entryFor(call).get(i.id),
 };
 
@@ -123,7 +132,7 @@ const upsert: SingleSpec<z.output<typeof ContactsUpsertInput>, { id: string; eta
     + 'to the existing contact instead. Such refusals are policy (gate_refused), not errors to get around. Other vCard data is preserved.',
   category: 'contacts', op: 'write', annotations: WRITE_DESTRUCTIVE, write: true, input: ContactsUpsertInput,
   idFields: [{ path: 'id', kind: 'contact' }], outputIds: [{ path: 'id', kind: 'contact' }],
-  legacyFamilies: ['contacts.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = await entryFor(call).upsert(defined({ id: i.id, etag: i.etag, fields: contactFields(i.fields) }));
     const label = labelOf(call);
@@ -137,7 +146,7 @@ const del: SingleSpec<z.output<typeof ContactsDeleteInput>, { deleted: true; bac
     + 'Requires the etag from the latest contacts_get of that contact; if it changed since, the call fails with a conflict: read it again and retry with the new etag.',
   category: 'contacts', op: 'write', annotations: WRITE_DESTRUCTIVE, write: true, input: ContactsDeleteInput,
   idFields: [{ path: 'id', kind: 'contact' }], outputIds: [],
-  legacyFamilies: ['contacts.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = await entryFor(call).delete({ id: i.id, etag: i.etag });
     return { ...r, outcome: `Deleted from ${labelOf(call)}. A backup is kept for the owner for 30 days.` };

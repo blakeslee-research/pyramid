@@ -5,6 +5,7 @@
 // Claude do more is confirmed with the passkey) and the page of a change that cannot be made. Pure functions of their view
 // models; every value is escaped; the passkey request options travel in an escaped data-* attribute.
 import { esc, fmtTime, hiddenFields, json, ownerShell, relTime, settingsButton, SETTINGS_APPLY_PATH, table, textField } from './layout';
+import { providerPlanSection } from './provider-account';
 import { previewBlock } from './tools';
 import { webPlanSection } from './web-tools';
 import type { ChangeLineView, ChangesView, PlanRefusedView, PlanView, ToolPlanPreview } from './types';
@@ -23,11 +24,17 @@ export const SECRET_AGAIN_TEXT ='For your safety Pyramid never shows a secret ba
 /** S4: the same, for a web tool's key. */
 export const KEY_AGAIN_TEXT = 'For your safety Pyramid never shows a key back to you. Paste the key once more to confirm it.';
 
+/** S5a: the same, for an account's password and iCloud's app-specific password. */
+export const PASSWORD_AGAIN_TEXT = 'For your safety Pyramid never shows a password back to you. Type the password once more to confirm it.';
+
 /** Above the confirm button when the lines do not show everything the change does (PlanView.unlisted). */
 export function unlistedText(n: number): string {
   const one = n === 1;
   return `This also changes ${n} other ${one ? 'setting' : 'settings'} that ${one ? 'is' : 'are'} not listed here. Saving saves ${one ? 'it' : 'them'} too. If you did not expect that, cancel.`;
 }
+/** S5a: the same, for an account that signs in with a password. */
+export const PASSWORD_REMOVAL_TEXT = 'After you save, one more step follows: Pyramid deletes this account’s stored password, its daily counters and the data it cached for it.';
+
 /** On the confirm page of an account's removal (PlanView.removal). */
 export function removalFollowsText(provider: 'google' | 'microsoft' | null): string {
   return `After you save, one more step follows: Pyramid deletes this account’s stored sign-in, its daily counters and the data it cached for it${provider === 'google' ? ', and withdraws the sign-in at Google' : ''}.`;
@@ -99,11 +106,15 @@ export function planPage(v: PlanView, nonce: string): string {
     : kept.length === 0 ? `<p class="notice" id="plan-direction" data-direction="narrow">${esc(NARROW_TEXT)}</p>`
       : `<p class="warn" id="plan-direction" data-direction="narrow" data-reason="ceiling">${esc(CEILING_NARROW_TEXT)} ${keptCodes}</p>`;
   // S4: a web tool's key is asked under its own name, and may be longer than a client secret.
-  const isKey = v.secretLabel !== undefined;
-  const secret = v.secretAgain ? `<p>${esc(isKey ? KEY_AGAIN_TEXT : SECRET_AGAIN_TEXT)}</p>${textField('secret', v.secretLabel ?? 'Client secret', '', { type: 'password', maxlength: isKey ? 2048 : 512, required: true })}` : '';
+  // S5a: a password is asked under its own name too.
+  const isPassword = v.provider !== undefined && v.provider !== null;
+  const isKey = !isPassword && v.secretLabel !== undefined;
+  const again = isPassword ? PASSWORD_AGAIN_TEXT : isKey ? KEY_AGAIN_TEXT : SECRET_AGAIN_TEXT;
+  const secret = v.secretAgain ? `<p>${esc(again)}</p>${textField('secret', v.secretLabel ?? 'Client secret', '', { type: 'password', maxlength: isPassword ? 256 : isKey ? 2048 : 512, required: true })}` : '';
   const unlistedCount = typeof v.unlisted === 'number' && Number.isSafeInteger(v.unlisted) && v.unlisted > 0 ? v.unlisted : 0;
   const unlisted = unlistedCount === 0 ? '' : `<p class="warn" id="plan-unlisted" data-unlisted="${esc(String(unlistedCount))}">${esc(unlistedText(unlistedCount))}</p>\n`;
-  const removal = v.removal === undefined || v.removal === null ? '' : `<p id="plan-removal">${esc(removalFollowsText(v.removal.provider))}</p>\n`;
+  const removal = v.removal === undefined || v.removal === null ? ''
+    : `<p id="plan-removal">${esc(v.removal.password === true ? PASSWORD_REMOVAL_TEXT : removalFollowsText(v.removal.provider))}</p>\n`;
   const stepUpAttr = widen ? ` data-stepup="${esc(json(v.stepUp))}"` : '';
   const stepUpField = widen ? '<input type="hidden" name="stepup" value="">' : '';
   const form = `<form method="post" action="${SETTINGS_APPLY_PATH}" id="confirm-change"${stepUpAttr}>${hiddenFields(v, { ...v.fields, hash: v.hash })}${stepUpField}${secret}<button type="submit">${widen ? 'Confirm with passkey and save' : 'Save this change'}</button></form>
@@ -113,7 +124,7 @@ export function planPage(v: PlanView, nonce: string): string {
 ${direction}
 ${warnings}<h2>Exactly what changes</h2>
 ${linesTable(v.lines, 'plan-lines')}
-${toolPreviewSection(v.preview)}${webPlanSection(v.web)}${unlisted}${removal}${form}
+${toolPreviewSection(v.preview)}${webPlanSection(v.web)}${providerPlanSection(v.provider)}${unlisted}${removal}${form}
 <p><a href="${esc(v.back)}">Cancel: change nothing</a></p>
 <p class="muted">Change code <code id="plan-hash">${esc(v.hash)}</code>. ${widen ? 'Your passkey confirms exactly this change: if anything else changes in the meantime, you are asked again.' : 'If someone else changes the settings in the meantime, you are shown the new difference first.'}</p>`;
   return ownerShell(v.section, 'Check this change', 'Nothing has been saved yet.', v, nonce, body);

@@ -252,6 +252,8 @@ export interface CardBatchDto { readonly cards: readonly FetchedCardDto[]; reado
 export interface CardCreatedDto { readonly local: string; readonly etag: string | null }
 /** The entity tag a write answered with (the PUT's, else the card-etag PROPFIND's), or null. */
 export interface CardEtagDto { readonly etag: string | null }
+/** S5a: the address books of the account's home, in server order, at most 100; `chosen` marks the one that is used. */
+export interface CardBookListDto { readonly books: readonly { readonly path: string; readonly name: string; readonly chosen: boolean }[] }
 
 export const CardListingDto = plain(strict({
   book: BookPathZ,
@@ -263,6 +265,9 @@ export const CardBatchDto = plain(strict({
 }));
 export const CardCreatedDto = plain(strict({ local: CardPathZ, etag: EtagZ }));
 export const CardEtagDto = plain(strict({ etag: EtagZ }));
+export const CardBookListDto = plain(strict({
+  books: z.array(strict({ path: BookPathZ, name: z.string().max(200), chosen: z.boolean() })).max(100),
+}));
 /** A book path (book()'s answer). */
 export const BookPathDto = plain(BookPathZ);
 /** Methods that answer nothing (snapshot: the core records the response; deleteCard). A `z.null()`, behind the same
@@ -275,12 +280,13 @@ export type ContactsSchemasMatchTypes = [
   Assert<Same<z.output<typeof CardBatchDto>, MutArrays<CardBatchDto>>>,
   Assert<Same<z.output<typeof CardCreatedDto>, CardCreatedDto>>,
   Assert<Same<z.output<typeof CardEtagDto>, CardEtagDto>>,
+  Assert<Same<z.output<typeof CardBookListDto>, MutArrays<CardBookListDto>>>,
   Assert<Same<z.output<typeof BookPathDto>, string>>,
   Assert<Same<z.output<typeof ContactsNullDto>, null>>,
 ];
 
 /** Every connector-facing schema, by name (the module's `dto`). */
-export const CONTACTS_DTO = freeze({ CardListingDto, CardBatchDto, CardCreatedDto, CardEtagDto, BookPathDto, ContactsNullDto });
+export const CONTACTS_DTO = freeze({ CardListingDto, CardBatchDto, CardCreatedDto, CardEtagDto, CardBookListDto, BookPathDto, ContactsNullDto });
 
 // =====================================================================================================================
 // The closed vocabulary of errors contacts connector code may raise
@@ -399,6 +405,11 @@ export interface ContactsConnector {
    * content type starts with text/vcard, skips a foreign, invalid or repeated href (event `card_href_skipped`, once).
    */
   listCards(): Promise<CardListingDto>;
+  /**
+   * S5a, for the owner's connection check only (no tool calls it): the address books of the home, after the home
+   * acquisition of book(), by one Depth-1 `home-list` PROPFIND, a repeated path dropped, at most 100. May be absent.
+   */
+  listBooks?(): Promise<CardBookListDto>;
   /**
    * ONE addressbook-multiget REPORT on the book (the `multiget` route) for at most 20 paths. Only wanted paths are kept,
    * the first answer for a path wins, a response without address-data is `missing` when its own or a propstat's status is

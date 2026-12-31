@@ -298,7 +298,7 @@ describe('the definitions: declarations by identity, the declared limits, capabi
     expect(caps).toEqual(icloudContacts.baseCapabilities);
     expect(caps).not.toBe(icloudContacts.baseCapabilities);
     const conn = icloudContactsConnector.create(th.h) as ContactsConnector;
-    expect(Object.keys(conn).sort()).toEqual(['book', 'createCard', 'deleteCard', 'listCards', 'multiget', 'putCard', 'snapshot']);
+    expect(Object.keys(conn).sort()).toEqual(['book', 'createCard', 'deleteCard', 'listBooks', 'listCards', 'multiget', 'putCard', 'snapshot']);
     expect(Object.isFrozen(conn)).toBe(true);
     expect(await carddavImpl({ baseCapabilities: ['contacts.labels.free'], davPreset: () => null }).capabilities(th.h)).toEqual(['contacts.labels.free']);
     expect([w.sent, w.t.state.calls, th.requests, th.cacheKeys, th.events]).toEqual([[], [], [], [], []]);

@@ -4,10 +4,14 @@
 // Removed: mailAddress, mailAccounts, capabilities and the top-level health. Not enveloped. No provider call.
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
+import { withSettings } from '../../../src/core/config';
 import { b64urlEncode } from '../../../src/core/crypto';
 import { encodePathId } from '../../../src/core/ids';
 import { buildServer } from '../../../src/mcp/server';
 import { localIso } from '../../../src/mcp/tools/account';
+import type { ProviderAccountDef } from '../../../src/settings/provider-doc';
+import { resetSettingsCache } from '../../../src/settings/store';
+import { panelDoc, panelSnapshot, STRONG_KEY } from '../config/helpers';
 import { TEST_PASSWORD } from '../../fakes/test-deps';
 import { callTool, errorOf, expectNoCanary, harness, listTools, readRpc, resetSeam, textOf } from './helpers';
 
@@ -146,6 +150,54 @@ describe('account_info', () => {
   it('rejects unknown arguments', async () => {
     const h = harness();
     expect(errorOf(await callTool(h, 'account_info', { verbose: true }))).toMatchObject({ code: 'invalid_input', field: 'verbose' });
+  });
+});
+
+describe('account_info with an account at another provider (S5a)', () => {
+  const server = { root: 'https://dav.example.net/', hosts: [] };
+  const account = (over: Partial<ProviderAccountDef> = {}): ProviderAccountDef => ({
+    label: 'Example', kind: 'standard', tag: 'work', address: 'me@example.org', aliases: [], user: 'me', smtpUser: null, enabled: true,
+    readOnly: false, draftOnly: false, mail: null, calendar: { ...server, ops: { read: true, write: true }, shared: ['k1.L293bmVyL3RlYW0v'] },
+    contacts: null, passwordRef: 'acct:work:0123456789ab', ...over,
+  });
+  // The request boundary reads the STORED document on every call (and replaces deps.cfg from it), so the account is seeded
+  // into the store, as linkedHarness does; the config is derived too, for what reads deps.cfg before a request.
+  const bed = async (def: ProviderAccountDef, policy?: Parameters<typeof panelDoc>[0]) => {
+    const h = harness({ env: { LINKED_TOKEN_KEY: STRONG_KEY }, now: () => NOW });
+    const providers = { minReader: 1, items: { accounts: { work: def }, icloudPassword: null } };
+    const doc = panelDoc({ ...policy, extra: { providers } });
+    const head = await h.state.settingsGet(-1);
+    await h.state.settingsApply(head.rev, JSON.stringify(doc), 'seed', null);
+    resetSettingsCache();
+    h.deps.cfg = withSettings(h.deps.cfg, panelSnapshot(doc));
+    return h;
+  };
+
+  it('its row, its status while no password is stored, its limits and its shared calendars', async () => {
+    const h = await bed(account({ dailyCaps: { 'calendar-writes': 3 } }));
+    await h.state.countQuota('calendar-writes@a:work', 2);
+    const r = plain(await callTool(h, 'account_info', {}));
+    expect(r.accounts.map((a: { account: string }) => a.account)).toEqual(['icloud', 'work']);
+    expect(r.accounts[1]).toMatchObject({ account: 'work', label: 'Example', address: 'me@example.org', status: 'password_missing' });
+    expect(typeof r.accounts[1].hint).toBe('string');
+    expect(Object.hasOwn(r.accounts[0], 'hint')).toBe(false);
+    expect(r.limits['account:work'].calendarWritesPerDay).toBe(3);
+    expect(r.usageToday['account:work'].calendarWrites).toBe(2);
+    expect(r.writableSharedCalendars).toEqual(['k2.work.L293bmVyL3RlYW0v']);
+    expect(JSON.stringify(r)).not.toContain('dav.example.net');
+    expect(h.egressCalls).toHaveLength(0);
+  });
+
+  it('a lone shared cap is shown under global with the shared counter, not under each account', async () => {
+    const h = await bed(account(), { policy: { outboundAllowlist: [], dailyCaps: { 'calendar-writes': 5 }, writableSharedCalendars: [] } });
+    await h.state.consumeQuota('calendar-writes@g', 4, 5, 'utc-day');
+    const r = plain(await callTool(h, 'account_info', {}));
+    expect(r.limits.global.calendarWritesPerDay).toBe(5);
+    expect(r.limits['account:work'].calendarWritesPerDay).toBeNull();
+    expect(r.limits['account:icloud'].calendarWritesPerDay).toBeNull();
+    expect(r.usageToday.global.calendarWrites).toBe(4);
+    // A shared counter is only written for the actions capped there: the others are null, not 0.
+    expect(r.usageToday.global.send).toBeNull();
   });
 });
 

@@ -230,8 +230,9 @@ function calendarCallContext(deps: AppDeps, sctx: ServiceContext, call: Calendar
       const policy = call.policy;
       if (policy === null) throw internal('policy_unavailable');
       // D6b: through the shared charge (src/gateway/quotas.ts chargeQuota): the call's account decides the storage key (the
-      // bare key `calendar-writes` / `deletes` for `icloud`, today's), one scope is today's single-key call, and a policy with
-      // caps at two or more scopes is one consumeQuotas call. Surface 'calendar' keeps today's failure surfacing for one scope.
+      // bare key `calendar-writes` / `deletes` for `icloud`, today's); a cap on the account's own scope alone is today's
+      // single-key call, and a shared cap or caps at two or more scopes are one consumeQuotas call. Surface 'calendar' keeps
+      // today's failure surfacing for the single key.
       await chargeQuota(store, policy, call.account, action, 1, {}, { log, cid, surface: 'calendar' });
     }),
 
@@ -266,7 +267,8 @@ function calendarCallContext(deps: AppDeps, sctx: ServiceContext, call: Calendar
       if (body.length > LIMITS.maxBackupChars) throw new BridgeError('too_large', { reason: 'backup_too_large' });
       let id: number;
       try {
-        id = await store.putBackup({ cid, kind: 'event', target, op, body });
+        // S5a: the account of a backup that is not iCloud's (the state stores none for `icloud`, today's row).
+        id = await store.putBackup({ cid, kind: 'event', target, op, body, ...(call.account === 'icloud' ? {} : { account: call.account }) });
       } catch {
         log.error('upstream', { cid, reason: 'backup_failed' });
         throw new BridgeError('internal', { reason: 'backup_failed' });

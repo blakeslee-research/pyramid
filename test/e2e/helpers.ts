@@ -217,6 +217,12 @@ export class World {
    * ends in the global `fetch`, so it is reached the way `linked` is: `fetch()` below replaces globalThis.fetch.
    */
   web: { readonly fetch: typeof fetch } | null = null;
+  /**
+   * S5a: the servers of password accounts. Sockets and requests for `hosts` go here: from the tool layer's egress (egressFor)
+   * and, for requests, from the Worker's own egress (the owner's connection check) through the replaced global `fetch`. The
+   * Worker's own SOCKETS are `cloudflare:sockets`, which a test file mocks itself (provider-accounts.test.ts).
+   */
+  providers: { readonly hosts: ReadonlySet<string>; readonly connect: ConnectFn; readonly fetch: typeof fetch } | null = null;
   private n = 0;
 
   private constructor(name: string, env: Env) {
@@ -259,16 +265,18 @@ export class World {
   egressFor(deps: AppDeps): Egress {
     const connect: ConnectFn = (addr, opts) => {
       if (this.connectError !== null) throw this.connectError;
+      if (this.providers?.hosts.has(addr.hostname)) return this.providers.connect(addr, opts);
       return this.connector.connect(addr, opts);
     };
     const linkedHosts = new Set(Object.values(LINKED_HOSTS));
     const fetchImpl: typeof fetch = (input, init) => {
       const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+      if (this.providers?.hosts.has(host)) return this.providers.fetch(input, init);
       return this.linked !== null && linkedHosts.has(host) ? this.linked.fetch(input, init) : this.dav.fetch(input, init);
     };
     const real = createEgress(deps.env, deps.cfg, { fetch: fetchImpl, connect });
     return {
-      openTcp: (service, timeoutMs) => { this.egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
+      openTcp: (service, timeoutMs, login) => { this.egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs, login); },
       davFetch: (req) => { this.egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
       linkedFetch: (req) => { this.egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
     };
@@ -286,7 +294,8 @@ export class World {
     this.activate();
     const ctx = createExecutionContext();
     const handler = worker.fetch as unknown as (r: Request, e: Env, c: ExecutionContext) => Promise<Response>;
-    const restoreFetch = this.linked === null && this.web === null ? null : interceptProviderFetch(this.linked?.fetch ?? null, this.web?.fetch ?? null);
+    const restoreFetch = this.linked === null && this.web === null && this.providers === null ? null
+      : interceptProviderFetch(this.linked?.fetch ?? null, this.web?.fetch ?? null, this.providers);
     let res: Response;
     try {
       res = await handler(req, env === undefined ? this.env : { ...this.env, ...env }, ctx);
@@ -567,10 +576,11 @@ const PROVIDER_HOSTS: ReadonlySet<string> = new Set(Object.values(LINKED_HOSTS))
 export const WEB_HOSTS: ReadonlySet<string> = new Set(['api.example.com', 'tasks.example.org', 'elsewhere.example']);
 
 /** Replaces globalThis.fetch (see above; S4: the web hosts too); returns the function that puts the real one back. */
-function interceptProviderFetch(providers: typeof fetch | null, web: typeof fetch | null): () => void {
+function interceptProviderFetch(providers: typeof fetch | null, web: typeof fetch | null, password: World['providers']): () => void {
   const real = globalThis.fetch.bind(globalThis);
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+    if (password?.hosts.has(host)) return password.fetch(input, init);
     if (providers !== null && PROVIDER_HOSTS.has(host)) return providers(input, init);
     return web !== null && WEB_HOSTS.has(host) ? web(input, init) : real(input, init);
   });

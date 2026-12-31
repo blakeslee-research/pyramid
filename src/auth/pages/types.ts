@@ -369,6 +369,8 @@ export interface AccountsManageView {
    * account that exists): which account, what kind, and whether the sign-in allows more than the switches asked for.
    */
   signedIn?: { account: string; kind: 'personal' | 'organisation' | null; extra: boolean } | null;
+  /** S5a: the accounts at other providers; absent: not shown. */
+  providers?: ProviderManageView;
 }
 
 export interface AccountEditView extends OwnerFrame {
@@ -379,6 +381,8 @@ export interface AccountEditView extends OwnerFrame {
   apps: readonly { id: string; label: string; provider: ProviderKind; secretStored: boolean | null }[] | null;
   /** icloud mode: the iCloud switches. */
   icloud?: ICloudSwitchesView | null;
+  /** S5a, icloud mode: which app-specific password is in use; null: the settings could not be read; absent: not shown. */
+  icloudPassword?: ICloudPasswordView | null;
   /** The quota actions a daily limit can be set for, in display order. */
   capActions: readonly string[];
   /** The deployment secret LINKED_TOKEN_KEY is missing or too weak (no sign-in can be stored): the page says so. */
@@ -471,13 +475,15 @@ export interface PlanView extends OwnerFrame {
    */
   unlisted?: number;
   /** The change removes an account: the page says the clean-up step that follows and what it deletes. Absent or null: not one. */
-  removal?: { provider: ProviderKind | null } | null;
+  removal?: { provider: ProviderKind | null; password?: boolean } | null;
   /** S3: a tool or preset change: what Claude will see afterwards (the planned state). Absent or null: not a tools change. */
   preview?: ToolPlanPreview | null;
   /** S4: a web tool change: what will be sent where and what Claude will read (the planned state). Absent or null: not one. */
   web?: WebPlanPreview | null;
   /** S4: the label of the field that asks for a secret again (absent: 'Client secret'). */
   secretLabel?: string;
+  /** S5a: a change to a password account or the iCloud password: where the password goes and what Claude may do. */
+  provider?: ProviderPlanPreview | null;
 }
 
 /** A change that cannot be made: the reasons in plain words. */
@@ -491,6 +497,8 @@ export interface RemoveCleanupView extends OwnerFrame {
   provider: ProviderKind | null;
   /** The app the account signed in through (posted with the clean-up so a Google sign-in can be withdrawn); null: unknown. */
   app: string | null;
+  /** S5a: the account signed in with a password (an account at another provider), not through an app. */
+  password?: boolean;
   /** null: the clean-up has not run yet (the page offers it). */
   result: null | {
     /** Rows deleted per kind. */
@@ -745,6 +753,8 @@ export interface MailFilterTestView {
 }
 
 export interface MailFilterPageView extends OwnerFrame {
+  /** S5a: the mail accounts at other providers (labels), and those among them no filter applies to. Absent: none exists. */
+  providerMail?: { accounts: readonly string[]; unfiltered: readonly string[] };
   /**
    * The state of the mail filter itself: 'none': no filter is stored (Claude sees all mail it may read); 'stored': a readable
    * filter is stored; 'unreadable': one is stored but cannot be applied (Claude reads no mail); 'unavailable': the settings
@@ -952,4 +962,153 @@ export interface WebPlanPreview {
     limits: string;
   };
   claude: ToolPreviewView | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// S5a: accounts at other providers (GET /owner/provider-account) and the iCloud password. A password is in no view: only
+// whether one is stored and since when.
+
+/** The ready-made choices of the first step (src/auth/provider-form.ts PROVIDER_CHOICES). */
+export type ProviderChoiceKey = 'fastmail' | 'mailbox' | 'yahoo' | 'icloud' | 'other';
+
+/** What the account form holds: what the owner typed or what is stored. Never a password. */
+export interface ProviderFormView {
+  /** '' while the account is new. */
+  id: string;
+  isNew: boolean;
+  choice: ProviderChoiceKey;
+  /** 'icloud': the servers are Apple's and are not offered as fields. */
+  kind: 'standard' | 'icloud';
+  label: string;
+  tag: 'personal' | 'work';
+  address: string;
+  /** Further own addresses, separated by spaces. */
+  aliases: string;
+  user: string;
+  smtpUser: string;
+  mail: boolean;
+  calendar: boolean;
+  contacts: boolean;
+  imapHost: string;
+  smtpHost: string;
+  smtpPort: '465' | '587';
+  serverSavesSent: boolean;
+  calendarRoot: string;
+  calendarHosts: string;
+  contactsRoot: string;
+  contactsHosts: string;
+}
+
+/** One server a password goes to. */
+export interface ProviderServerView { what: string; host: string }
+
+/** The switches of a password account; null: the account does not have that service. */
+export interface ProviderSwitchesView {
+  enabled: boolean;
+  readOnly: boolean;
+  draftOnly: boolean;
+  mail: { read: boolean; write: boolean; send: boolean } | null;
+  calendar: { read: boolean; write: boolean } | null;
+  contacts: { read: boolean; write: boolean } | null;
+}
+
+/** One account at another provider as the Accounts page shows it. */
+export interface ProviderAccountSummaryView {
+  id: string;
+  label: string;
+  kind: 'standard' | 'icloud';
+  switches: ProviderSwitchesView;
+  /** Whether its password is stored. */
+  password: SecretStateView;
+  servers: readonly ProviderServerView[];
+}
+
+/** The same with everything its own page shows. */
+export interface ProviderAccountView extends ProviderAccountSummaryView {
+  /** The account's own send allowlist; null: none of its own. */
+  allowlist: readonly string[] | null;
+  caps: Readonly<Record<string, number>>;
+  /** Calendar ids, shared by others, that Claude may change. */
+  shared: readonly string[];
+  /** The folders the owner chose, by role. */
+  folders: Readonly<Record<string, string>>;
+  /** The address book the owner chose; null: found by itself. */
+  book: string | null;
+  /** Whether the mail filter applies to it; null: it has no mail. */
+  mailFilter: MailFilterStateView | null;
+}
+
+/** The Accounts page's part about accounts at other providers. */
+export interface ProviderManageView {
+  /** null: the settings could not be read. */
+  accounts: readonly ProviderAccountSummaryView[] | null;
+  /** Stored accounts this version cannot apply (they can be removed). */
+  dropped: readonly string[];
+  /** Account ids that are no longer in the settings but still have a stored password; null: unknown. */
+  passwordLeftovers: readonly string[] | null;
+  /** Problems of the stored accounts in plain words. */
+  problems: readonly string[];
+}
+
+/** Which password iCloud uses now. */
+export interface ICloudPasswordView {
+  /** 'panel': the one stored here; 'deployment': the Worker secret; 'none': neither. */
+  source: 'panel' | 'deployment' | 'none';
+  /** The stored panel password; only with source 'panel'. */
+  stored: SecretStateView | null;
+  /** The deployment also has its own secret (so taking the panel's back leaves iCloud working). */
+  deploymentHasOne: boolean;
+}
+
+export type ProviderServiceName = 'imap' | 'smtp' | 'caldav' | 'carddav';
+
+/** What the connection check found for one service. */
+export interface ProviderServiceCheckView {
+  service: ProviderServiceName;
+  ok: boolean;
+  ms: number;
+  folders: readonly { name: string; role: string | null; view: boolean }[] | null;
+  calendars: readonly { name: string; id: string; shared: boolean; readOnly: boolean }[] | null;
+  books: readonly { path: string; name: string; chosen: boolean }[] | null;
+  /** Why it failed, in plain words; null when it worked. */
+  problem: string | null;
+}
+
+export interface ProviderCheckView {
+  services: readonly ProviderServiceCheckView[];
+  /** Why the check could not be run at all. */
+  reasons: readonly string[];
+}
+
+export interface ProviderPageView extends OwnerFrame {
+  /** 'choose': the ready-made choices; 'new': the form of a new account; 'edit': one stored account. */
+  mode: 'choose' | 'new' | 'edit';
+  /** null in mode 'choose', and when the account could not be read or does not exist. */
+  form: ProviderFormView | null;
+  account: ProviderAccountView | null;
+  check: ProviderCheckView | null;
+  /** Why the form that was just sent is refused; empty: nothing was refused. */
+  reasons: readonly string[];
+  capActions: readonly string[];
+  problems: readonly string[];
+  settingsOff: boolean;
+  tokenKeyMissing?: boolean;
+}
+
+/** The confirm page's part about a password: where it goes, what Claude may do, which mail filter applies. */
+export interface ProviderPlanPreview {
+  heading: string;
+  note: string;
+  /** null: this change sends no password anywhere new (nothing to say). */
+  servers: readonly ProviderServerView[] | null;
+  /** The sentence above the servers. */
+  serversLead: string;
+  /** What Claude may do with the account, one sentence each. */
+  may: readonly string[];
+  /** The mail filter of this account; null: no mail. */
+  filter: 'on' | 'off' | 'unreadable' | 'unavailable' | null;
+  /** The account has mail filter settings of its own (else those for all accounts apply). */
+  filterOwn?: boolean;
+  /** Further plain warnings. */
+  warnings: readonly string[];
 }

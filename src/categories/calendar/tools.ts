@@ -24,6 +24,7 @@
 // at this module's top level would be read before server.ts has evaluated. The annotations are therefore written out here
 // (the same four hints, in the same order, as READ_ONLY and writeHints there).
 import type { z } from 'zod';
+import type { Family } from '../../core/config';
 import type { ServiceContext } from '../../core/context';
 import type {
   CalendarInfo, CalendarService, CalendarWriteResult, EventDetail, EventFields, EventInstance, Page,
@@ -32,6 +33,7 @@ import type { BridgeAnnotations } from '../../mcp/server';
 import {
   CreateEventInput, DeleteEventInput, EmptyInput, EventChanges, GetEventInput, ListEventsInput, normEmail, RespondInput, UpdateEventInput,
 } from '../../mcp/schemas';
+import { accountDeps, isProviderBinding } from '../../gateway/accounts';
 import type { AnyToolSpec, FanoutSpec, SingleSpec, ToolCall } from '../../gateway/tools';
 import { createCalendarEntry } from './entry';
 
@@ -53,6 +55,16 @@ function changes(c: z.output<typeof EventChanges>): EventFields {
 /** The label an outcome sentence names when the call has no target (the synthesized iCloud account's label; owner decision 3). */
 const DEFAULT_LABEL = 'iCloud';
 
+/** The calendar program a text names: Apple's for an iCloud account, any other's for the rest (S5a). */
+const APPLE_APP = 'Apple Calendar';
+const OWN_APP = 'your calendar app';
+
+/** Whether the account of this call is at Apple (iCloud itself, or a further Apple Account): only there do the texts name
+ *  Apple Calendar and say what the server emails, which is iCloud's behaviour. */
+function isApple(call: ToolCall): boolean {
+  return call.target === null || call.target.binding.connector === 'icloud-calendar';
+}
+
 /** The label of the account of this call, for outcome sentences (the core sanitized it: SEC-88). */
 function labelOf(call: ToolCall): string {
   return call.target?.label ?? DEFAULT_LABEL;
@@ -64,27 +76,31 @@ export type CalendarWriteKind = 'created' | 'updated' | 'deleted' | 'responded';
 /**
  * The sentence for a write's outcome. D6b: it names the account's label ("Created in {label}.", "Deleted from {label}.",
  * "{label} will email invitations…"), where it said "iCloud" or nothing before; `label` defaults to the synthesized label.
+ * S5a: `apple` false (an account at another provider) promises no email, which only iCloud is known to send, and names no
+ * Apple program.
  */
-export function explainCalendarWrite(r: CalendarWriteResult, kind: CalendarWriteKind, label: string = DEFAULT_LABEL): CalendarWriteResult & { outcome: string } {
+export function explainCalendarWrite(r: CalendarWriteResult, kind: CalendarWriteKind, label: string = DEFAULT_LABEL, apple = true): CalendarWriteResult & { outcome: string } {
   const g = r.gate;
   const done = kind === 'created' ? `Created in ${label}.` : kind === 'updated' ? `Updated in ${label}.`
     : kind === 'deleted' ? `Deleted from ${label}.` : `Response saved in ${label}.`;
+  const answered = apple ? `${label} notifies the organizer.` : 'Whether the organizer is notified depends on the calendar server of this account.';
   let outcome: string;
   switch (g.decision) {
     case 'allow':
       outcome = kind === 'responded'
-        ? `${done} ${label} notifies the organizer.`
-        : `${done} ${label} will email invitations or updates to ${g.attendees.length} allowlisted attendee(s).`;
+        ? `${done} ${answered}`
+        : apple ? `${done} ${label} will email invitations or updates to ${g.attendees.length} allowlisted attendee(s).`
+          : `${done} Whether the ${g.attendees.length} allowlisted attendee(s) are emailed invitations or updates depends on the calendar server of this account.`;
       break;
     case 'stripped':
       outcome = `${done} WITHOUT attendees: ${g.removed.length} attendee(s) not on the owner's allowlist were removed and no invitation was sent. `
-        + 'The owner can invite them from Apple Calendar.';
+        + `The owner can invite them from ${apple ? APPLE_APP : OWN_APP}.`;
       break;
     case 'refused':
       outcome = `Refused by policy (${g.reason}); nothing was changed.`;
       break;
     default:
-      outcome = kind === 'responded' ? `${done} ${label} notifies the organizer.` : `${done} No invitations were sent.`;
+      outcome = kind === 'responded' ? `${done} ${answered}` : `${done} No invitations were sent.`;
   }
   return { ...r, outcome };
 }
@@ -100,14 +116,14 @@ export function noteUnexpandedListing(p: Page<EventInstance>): Page<EventInstanc
 }
 
 /** The note text of a listing (the same sentences as noteUnexpandedListing): `skipped` is the sum over the sources. */
-export function unexpandedNote(skipped: number): string {
+export function unexpandedNote(skipped: number, app: string = APPLE_APP): string {
   const count = skipped > 0 ? `${skipped} recurring event(s) could not be expanded safely, so some or all of their occurrences are missing here. ` : '';
-  return `${count}Events marked recurrenceUnexpanded are shown once, as stored, without their other occurrences. Check recurring events in Apple Calendar on a device.`;
+  return `${count}Events marked recurrenceUnexpanded are shown once, as stored, without their other occurrences. Check recurring events in ${app} on a device.`;
 }
 
-export function noteUnexpandedEvent(e: EventDetail): EventDetail & { note?: string } {
+export function noteUnexpandedEvent(e: EventDetail, app: string = APPLE_APP): EventDetail & { note?: string } {
   if (e.recurrenceUnexpanded !== true) return e;
-  return { ...e, note: 'This event repeats, but its repeat rule could not be expanded safely here, so individual occurrences are not available. Check it in Apple Calendar on a device.' };
+  return { ...e, note: 'This event repeats, but its repeat rule could not be expanded safely here, so individual occurrences are not available. Check it in ' + app + ' on a device.' };
 }
 
 function logGate(call: ToolCall, tool: string, r: CalendarWriteResult): void {
@@ -122,6 +138,11 @@ const ETAG_HINT = 'Requires the etag from the latest read of this event (calenda
 const READ_ONLY: BridgeAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE_PLAIN: BridgeAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 const WRITE_DESTRUCTIVE: BridgeAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+
+/** The families that list a read or a write tool (some one effective): iCloud's, or (S5a) an account at another provider
+ *  with this service; which account may do what is its binding's ops. */
+const READ_FAMILIES: readonly Family[] = ['calendar.read', 'other.calendar.read'];
+const WRITE_FAMILIES: readonly Family[] = ['calendar.write', 'other.calendar.read'];
 
 /** Entries built here for accounts other than icloud, once per source context (building one does no I/O). */
 const OWN_ENTRIES = new WeakMap<ServiceContext, Map<string, CalendarService>>();
@@ -141,7 +162,9 @@ function entryFor(call: ToolCall): CalendarService {
   }
   let e = per.get(account);
   if (e === undefined) {
-    e = createCalendarEntry(call.deps, call.sctx, account);
+    // S5a: an account at another provider runs over its own Config (address, own addresses, shared calendars, switches).
+    const deps = call.target !== null && isProviderBinding(call.target) ? accountDeps(call.deps, account) : call.deps;
+    e = createCalendarEntry(deps, call.sctx, account);
     per.set(account, e);
   }
   return e;
@@ -152,7 +175,7 @@ const listCalendars: FanoutSpec<z.output<typeof EmptyInput>, CalendarInfo> = {
   description: 'List calendars with ids, names, whether each is shared and whether the bridge may write to it. Covers every calendar account you can use '
     + 'unless narrowed with accounts or tags (call accounts_list to see them); each calendar carries its account.',
   category: 'calendar', op: 'read', annotations: READ_ONLY, write: false, input: EmptyInput,
-  idFields: [], outputIds: [{ path: 'id', kind: 'calendar' }], legacyFamilies: ['calendar.read'],
+  idFields: [], outputIds: [{ path: 'id', kind: 'calendar' }], legacyFamilies: READ_FAMILIES,
   targeting: 'fanout', merge: { key: 'name', dir: 'asc', compare: 'none' },
   page: async (_i, call) => ({ items: await entryFor(call).listCalendars(), next: null }),
 };
@@ -165,12 +188,16 @@ const listEvents: FanoutSpec<z.output<typeof ListEventsInput>, EventInstance> = 
   category: 'calendar', op: 'read', annotations: READ_ONLY, write: false, input: ListEventsInput,
   idFields: [{ path: 'calendarIds[]', kind: 'calendar' }],
   outputIds: [{ path: 'eventId', kind: 'event' }, { path: 'calendarId', kind: 'calendar' }],
-  legacyFamilies: ['calendar.read'],
+  legacyFamilies: READ_FAMILIES,
   // MERGE KEY: `start` is `{date}` or `{dateTime, timeZone}` (EventTimeOut). The 'instant' comparison must read
   // `start.dateTime ?? start.date` (an all-day event compares by its date, at the owner's midnight); ties by account, then id.
   targeting: 'fanout', merge: { key: 'start', dir: 'asc', compare: 'instant' },
   // D-1 note, under today's conditions: some series were not expanded (the summed `skipped`), or an item is shown unexpanded.
-  summarize: (m) => (m.skipped > 0 || m.items.some((i) => i.recurrenceUnexpanded === true) ? { note: unexpandedNote(m.skipped) } : {}),
+  // S5a: an item of another account than iCloud makes the note name no Apple program (`skipped` carries no account, so a
+  // source that only skipped events cannot be told apart).
+  summarize: (m) => (m.skipped > 0 || m.items.some((i) => i.recurrenceUnexpanded === true)
+    ? { note: unexpandedNote(m.skipped, m.items.every((i) => ((i as { readonly account?: string }).account ?? 'icloud') === 'icloud') ? APPLE_APP : OWN_APP) }
+    : {}),
   page: async (i, call, req) => {
     // The category's own cursor of THIS account (today's `p1.` form, carrying today's query hash over start, end, calendarIds
     // and text); the page size and position are the core's.
@@ -186,10 +213,10 @@ const getEvent: SingleSpec<z.output<typeof GetEventInput>, EventDetail & { note?
   category: 'calendar', op: 'read', annotations: READ_ONLY, write: false, input: GetEventInput,
   idFields: [{ path: 'eventId', kind: 'event' }],
   outputIds: [{ path: 'eventId', kind: 'event' }, { path: 'calendarId', kind: 'calendar' }],
-  legacyFamilies: ['calendar.read'], targeting: 'byId',
+  legacyFamilies: READ_FAMILIES, targeting: 'byId',
   run: async (i, call) => noteUnexpandedEvent(await (i.recurrenceId === undefined
     ? entryFor(call).getEvent(i.eventId)
-    : entryFor(call).getEvent(i.eventId, i.recurrenceId))),
+    : entryFor(call).getEvent(i.eventId, i.recurrenceId)), isApple(call) ? APPLE_APP : OWN_APP),
 };
 
 const createEvent: SingleSpec<z.output<typeof CreateEventInput>, CalendarWriteResult & { outcome: string }> = {
@@ -199,10 +226,10 @@ const createEvent: SingleSpec<z.output<typeof CreateEventInput>, CalendarWriteRe
     + 'created without attendees and the result lists who was removed. Shared calendars are refused unless the owner enabled them.',
   category: 'calendar', op: 'write', annotations: WRITE_PLAIN, write: true, input: CreateEventInput,
   idFields: [{ path: 'calendarId', kind: 'calendar' }], outputIds: [{ path: 'eventId', kind: 'event' }],
-  legacyFamilies: ['calendar.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const { idempotencyKey: _k, ...fields } = i;
-    const r = explainCalendarWrite(await entryFor(call).createEvent(defined({ ...fields, attendees: attendees(fields.attendees) })), 'created', labelOf(call));
+    const r = explainCalendarWrite(await entryFor(call).createEvent(defined({ ...fields, attendees: attendees(fields.attendees) })), 'created', labelOf(call), isApple(call));
     logGate(call, 'calendar_create_event', r);
     return r;
   },
@@ -213,11 +240,11 @@ const updateEvent: SingleSpec<z.output<typeof UpdateEventInput>, CalendarWriteRe
   description: `Change an event in the account you name (the event id must belong to it). For a recurring event use scope 'this' with a recurrenceId for one instance, or 'all'. ${ETAG_HINT} ${SHARED_HINT} cannot be changed here.`,
   category: 'calendar', op: 'write', annotations: WRITE_DESTRUCTIVE, write: true, input: UpdateEventInput,
   idFields: [{ path: 'eventId', kind: 'event' }], outputIds: [{ path: 'eventId', kind: 'event' }],
-  legacyFamilies: ['calendar.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = explainCalendarWrite(await entryFor(call).updateEvent(defined({
       eventId: i.eventId, etag: i.etag, recurrenceId: i.recurrenceId, scope: i.scope, changes: changes(i.changes),
-    })), 'updated', labelOf(call));
+    })), 'updated', labelOf(call), isApple(call));
     logGate(call, 'calendar_update_event', r);
     return r;
   },
@@ -228,11 +255,11 @@ const deleteEvent: SingleSpec<z.output<typeof DeleteEventInput>, CalendarWriteRe
   description: `Delete an event (scope 'all') or one occurrence (scope 'this' with recurrenceId) in the account you name (the event id must belong to it). ${ETAG_HINT} A backup is kept for the owner for 30 days. ${SHARED_HINT} cannot be deleted here.`,
   category: 'calendar', op: 'write', annotations: WRITE_DESTRUCTIVE, write: true, input: DeleteEventInput,
   idFields: [{ path: 'eventId', kind: 'event' }], outputIds: [{ path: 'eventId', kind: 'event' }],
-  legacyFamilies: ['calendar.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = explainCalendarWrite(await entryFor(call).deleteEvent(defined({
       eventId: i.eventId, etag: i.etag, recurrenceId: i.recurrenceId, scope: i.scope,
-    })), 'deleted', labelOf(call));
+    })), 'deleted', labelOf(call), isApple(call));
     logGate(call, 'calendar_delete_event', r);
     return r;
   },
@@ -244,11 +271,11 @@ const respond: SingleSpec<z.output<typeof RespondInput>, CalendarWriteResult & {
     + 'Allowed only when the organizer is on the allowlist; the organizer is then notified.',
   category: 'calendar', op: 'write', annotations: WRITE_PLAIN, write: true, input: RespondInput,
   idFields: [{ path: 'eventId', kind: 'event' }], outputIds: [{ path: 'eventId', kind: 'event' }],
-  legacyFamilies: ['calendar.write'], targeting: 'account',
+  legacyFamilies: WRITE_FAMILIES, targeting: 'account',
   run: async (i, call) => {
     const r = explainCalendarWrite(await entryFor(call).respond(defined({
       eventId: i.eventId, etag: i.etag, recurrenceId: i.recurrenceId, response: i.response,
-    })), 'responded', labelOf(call));
+    })), 'responded', labelOf(call), isApple(call));
     logGate(call, 'calendar_respond', r);
     return r;
   },

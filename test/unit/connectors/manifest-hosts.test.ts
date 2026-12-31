@@ -12,6 +12,7 @@ import { CONNECTOR_SPECS } from '../../../src/config/connectors';
 import { DAV_HOST_RE, LINKED_API_PATH, LINKED_HOSTS, TCP_TARGETS } from '../../../src/core/egress';
 import type { ConnectorManifestDecl, HostDecl } from '../../../src/gateway/contract';
 import { CONNECTOR_DECLS } from '../../../src/gateway/registry';
+import { bindSettings, checkRequest, compileManifest } from '../../../src/gateway/routes';
 import { SRC_FILES } from '../../security/scan-lib';
 
 const DECLS: readonly (readonly [string, ConnectorManifestDecl])[] = Object.entries(CONNECTOR_DECLS);
@@ -195,5 +196,51 @@ describe('no manifest declares a host outside the pinned set or the named host s
     expect(d.egress.smtp?.ports).toEqual([465, 587]);
     expect(d.egress.smtp?.portSetting).toBe('smtpPort');
     expect(d.egress.smtp?.ports).toContain(TCP_TARGETS.smtp.port);
+  });
+});
+
+describe('S5a: the iCloud path shapes are the iCloud presets\' own; the generic DAV connectors take any server\'s', () => {
+  const PAIRS = [['icloud-calendar', 'caldav', 'ics', 'calendars'], ['icloud-contacts', 'carddav', 'vcf', 'carddavhome']] as const;
+
+  const bound = (id: string, settings: unknown) => {
+    const compiled = compileManifest(decl(id), 'bridge.test');
+    if (!compiled.ok) throw new Error(`${id} does not compile: ${JSON.stringify(compiled.problems)}`);
+    const b = bindSettings(compiled.manifest, settings);
+    if (!b.ok) throw new Error(`${id} does not bind: ${JSON.stringify(b.problems)}`);
+    return b.checker;
+  };
+
+  it('every path of an iCloud preset is rooted at / or at /<digits>/; the generic declaration shares no route object with it', () => {
+    for (const [icloud, generic] of PAIRS) {
+      const mine = decl(icloud).egress.http![0]!.routes;
+      for (const r of mine) expect(r.path === '/' || r.path.startsWith('/[0-9]{1,20}/'), `${icloud} ${r.name} ${r.path}`).toBe(true);
+      expect(mine).not.toBe(decl(generic).egress.http![0]!.routes);
+      expect(decl(generic).egress.http![0]!.routes.map((r) => r.name).filter((n) => n !== 'well-known')).toEqual(mine.map((r) => r.name));
+    }
+  });
+
+  it('the wide routes admit the paths of other servers; the iCloud preset refuses them', () => {
+    for (const [icloud, generic, ext, home] of PAIRS) {
+      const endpoint = generic;
+      const wide = bound(generic, { root: 'https://dav.example.net/' });
+      const narrow = bound(icloud, {});
+      const get = `${ext === 'ics' ? 'event' : 'card'}-get`;
+      for (const path of [`/owner/work/a.${ext}`, `/remote.php/dav/${home}/owner/work/a.${ext}`, `/owner%40example.org/work/a.${ext}`]) {
+        expect(checkRequest(wide, endpoint, { route: get, method: 'GET', path }).ok, `${generic} ${path}`).toBe(true);
+        expect(checkRequest(narrow, endpoint, { route: get, method: 'GET', path }).ok, `${icloud} ${path}`).toBe(false);
+      }
+      for (const path of ['/', '/remote.php/dav/', '/principals/users/owner', `/${'d/'.repeat(8)}`]) {
+        const headers = { depth: '0', 'content-type': 'application/xml; charset=utf-8' };
+        expect(checkRequest(wide, endpoint, { route: 'home-set', method: 'PROPFIND', path, headers, body: '<x/>' }).ok, `${generic} ${path}`).toBe(true);
+      }
+      const known = checkRequest(wide, endpoint, {
+        route: 'well-known', method: 'PROPFIND', path: `/.well-known/${generic}`, headers: { depth: '0', 'content-type': 'application/xml; charset=utf-8' }, body: '<x/>',
+      });
+      expect(known.ok, generic).toBe(true);
+      // Still not anything: a segment starting with a dot, and more than eight segments, are outside the routes.
+      for (const path of [`/.hidden/a.${ext}`, `/${'d/'.repeat(9)}a.${ext}`]) {
+        expect(checkRequest(wide, endpoint, { route: get, method: 'GET', path }).ok, `${generic} ${path}`).toBe(false);
+      }
+    }
   });
 });

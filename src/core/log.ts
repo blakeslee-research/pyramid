@@ -50,6 +50,7 @@ const UPSTREAMS: ReadonlySet<string> = new Set(['imap', 'smtp', 'caldav', 'cardd
 const FAMILIES: ReadonlySet<string> = new Set([
   'mail.read', 'mail.write', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read', 'contacts.write',
   'm365.mail.read', 'gmail.mail.read',
+  'other.mail.read', 'other.calendar.read', 'other.contacts.read',
 ]);
 /**
  * The only values the `connector` field carries: a connector id, the rule of src/gateway/routes.ts and the contract

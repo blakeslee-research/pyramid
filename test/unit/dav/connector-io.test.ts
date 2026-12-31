@@ -429,3 +429,55 @@ describe('withHome over a port equals the frozen withHome', () => {
     expect(r.homes).toEqual([STALE.caldav, CAL_HOME]);
   });
 });
+
+describe('S5a: a generic preset asks /.well-known first', () => {
+  const preset: DavPreset = {
+    service: 'caldav', rootUrl: 'https://dav.example.net/', wellKnownPath: '/.well-known/caldav',
+    originOk: (o) => o === 'https://dav.example.net',
+  };
+  /** A port over scripted answers per route: a multistatus body, or the error the transport raises. */
+  function scripted(answers: Readonly<Record<string, string | BridgeError>>): { port: DavPort; asked: string[] } {
+    const asked: string[] = [];
+    const port: DavPort = {
+      propfind: async (route, host, path) => {
+        asked.push(`${route} ${host}${path}`);
+        const a = answers[route];
+        if (a === undefined) throw new BridgeError('not_found');
+        if (a instanceof BridgeError) throw a;
+        return { ...multistatusCounted(a), finalUrl: `https://${host}${path}` };
+      },
+      cacheGet: async () => null, cachePut: async () => undefined, cacheDelete: async () => undefined,
+    };
+    return { port, asked };
+  }
+  const principal = principalAt('/owner/');
+  const home = ms(`<d:response><d:href>/owner/</d:href>${ok200('<c:calendar-home-set><d:href>/owner/</d:href></c:calendar-home-set>')}</d:response>`);
+  const found = { origin: 'https://dav.example.net', principalPath: '/owner/', homePath: '/owner/', collectionPath: null };
+  const WELL = 'well-known dav.example.net/.well-known/caldav';
+
+  it('an answer there is used and the root is not asked', async () => {
+    const s = scripted({ 'well-known': principal, 'home-set': home });
+    expect(await discoverHomeVia(s.port, preset)).toEqual(found);
+    expect(s.asked).toEqual([WELL, 'home-set dav.example.net/owner/']);
+  });
+
+  it('any other failure falls back to the root URL', async () => {
+    const s = scripted({ principal, 'home-set': home });
+    expect(await discoverHomeVia(s.port, preset)).toEqual(found);
+    expect(s.asked).toEqual([WELL, 'principal dav.example.net/', 'home-set dav.example.net/owner/']);
+  });
+
+  it('a refused password, an open breaker and an account without its password stop there', async () => {
+    for (const code of ['upstream_auth_failed', 'circuit_open', 'disabled'] as const) {
+      const s = scripted({ 'well-known': new BridgeError(code), principal, 'home-set': home });
+      await expect(discoverHomeVia(s.port, preset)).rejects.toMatchObject({ code });
+      expect(s.asked).toEqual([WELL]);
+    }
+  });
+
+  it('a redirect to an unlisted host is the error reported when the root fails too', async () => {
+    const s = scripted({ 'well-known': new BridgeError('upstream_unavailable', { reason: 'redirect_rejected' }) });
+    await expect(discoverHomeVia(s.port, preset)).rejects.toMatchObject({ detail: { reason: 'redirect_rejected' } });
+    expect(s.asked).toEqual([WELL, 'principal dav.example.net/']);
+  });
+});

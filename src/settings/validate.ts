@@ -28,6 +28,10 @@
 // limit that fails makes it unreadable: FAIL_CLOSED.web (no web tools) and one `settings_section_unreadable{section:'web'}`. One
 // bad entry, or one whose name another tool has (built-in, renamed, preset, dropped preset, a former name, another web tool),
 // is dropped on its own (`web_tool_dropped{webTool, field, reason}`): the other tool keeps the name.
+// S5a, the `providers` section (src/settings/provider-doc.ts): missing is null (no such account; iCloud uses the Worker secret); a
+// shell or a bound of the section that fails makes it unreadable: FAIL_CLOSED.providers and one
+// `settings_section_unreadable{section:'providers'}`. One bad account, one whose id a stored sign-in account has (a dropped one
+// included), or two at one mailbox are dropped on their own (`provider_account_dropped{account, field, reason}`).
 // The only gateway module this file imports is src/gateway/tool-catalog.ts, and only its function presetProblem, called
 // at validation time, never at load (the catalogue reads the tool specs lazily).
 import { presetProblem } from '../gateway/tool-catalog';
@@ -39,6 +43,7 @@ import {
   type SettingsProblem, type SettingsView,
 } from './doc';
 import { UNREADABLE_SETTINGS, parseMailFilterSection } from './mail-filter-doc';
+import { parseProvidersSection } from './provider-doc';
 import {
   isCategoryToolName, MAX_TOOLS_SECTION_BYTES, parseToolsItems, reservedToolNames, toolsViewOf, type ToolsDrops, type ToolsItems,
   type ToolsView,
@@ -89,6 +94,7 @@ export function failClosedFor(present: Iterable<SectionName>, cause: 'section' |
     tools: p.has('tools') ? FAIL_CLOSED.tools : null,
     mailFilter: p.has('mailFilter') ? (cause === 'settings' ? UNREADABLE_SETTINGS : FAIL_CLOSED.mailFilter) : null,
     web: p.has('web') ? FAIL_CLOSED.web : null,
+    providers: p.has('providers') ? FAIL_CLOSED.providers : null,
   });
 }
 
@@ -119,6 +125,29 @@ export function droppedWebTools(snapshot: { readonly problems: readonly Settings
     if (p.code !== 'web_tool_dropped' || typeof p.webTool !== 'string') continue;
     out.push({ id: p.webTool, field: p.field ?? '', reason: p.reason ?? 'shape' });
   }
+  return out;
+}
+
+/**
+ * The stored provider accounts the read-time parse dropped in `snapshot`, for the panel (S5a): still stored, changeable with
+ * provider.put and removable with provider.remove. `field` and `reason` as in `provider_account_dropped`. In problem order.
+ */
+export function droppedProviderAccounts(snapshot: { readonly problems: readonly SettingsProblem[] }): { id: string; field: string; reason: string }[] {
+  const out: { id: string; field: string; reason: string }[] = [];
+  for (const p of snapshot?.problems ?? []) {
+    if (p.code !== 'provider_account_dropped' || typeof p.account !== 'string') continue;
+    out.push({ id: p.account, field: p.field ?? '', reason: p.reason ?? 'shape' });
+  }
+  return out;
+}
+
+/** Every id the stored `accounts` section `sec` holds, read leniently (dropped accounts and an unreadable section included): the
+ *  ids no provider account may have. */
+export function storedSignInIds(sec: unknown): Set<string> {
+  const out = new Set<string>();
+  const items: unknown = isPlainObject(sec) ? sec.items : null;
+  if (!Array.isArray(items)) return out;
+  for (const a of Array.from(items as unknown[])) if (isPlainObject(a) && typeof a.id === 'string') out.add(a.id);
   return out;
 }
 
@@ -289,9 +318,18 @@ export function validateDoc(raw: unknown): ValidatedDoc {
       web = parsed ?? FAIL_CLOSED.web;
     }
 
+    let providers: SettingsView['providers'] = null;
+    const providerItems = itemsOf('providers');
+    if (providerItems !== undefined) {
+      const parsed = providerItems === null ? null
+        : parseProvidersSection(sections.providers, providerItems, storedSignInIds(sections.accounts), problems);
+      if (parsed === null && providerItems !== null) unreadable('providers');
+      providers = parsed ?? FAIL_CLOSED.providers;
+    }
+
     const view: SettingsView = apps === null && accounts === null && icloud === null && policy === null && tools === null && mailFilter === null
-      && web === null
-      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter, web });
+      && web === null && providers === null
+      ? EMPTY_VIEW : deepFreeze({ apps, accounts, icloud, policy, tools, mailFilter, web, providers });
     return { doc: deepFreeze(raw as unknown as PanelDoc), view, problems: Object.freeze(problems), present };
   } catch {
     return invalidDoc();

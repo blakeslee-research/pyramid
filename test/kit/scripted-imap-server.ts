@@ -18,6 +18,9 @@
 // (EOF instead of an answer); COPY/MOVE without COPYUID or with entries left out; APPEND without APPENDUID; a listing
 // FETCH without RFC822.SIZE; a slow command that advances the kit's clock before it answers.
 //
+// S5a: setGreeting, acceptOnly and the special-use attributes of a mailbox seed (\Sent … \All, \Flagged, \Important) make it
+// an ordinary provider's server (PROVIDER_GREETING, PROVIDER_CAPABILITIES).
+//
 // Every command is recorded (verb, decoded mailbox, the rest of the line, connection number); AUTHENTICATE is recorded
 // without its argument, so no credential is ever kept.
 import type { ConnectFn } from '../../src/core/egress';
@@ -215,8 +218,20 @@ export interface ImapWorldHooks {
   record?(c: MailWorldCommand): void;
 }
 
+/** The greeting of an ordinary IMAP server (S5a): the capabilities before the login, AUTH=PLAIN and SASL-IR among them. */
+export const PROVIDER_GREETING = '* OK [CAPABILITY IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE LITERAL+ AUTH=PLAIN AUTH=LOGIN] ready.';
+/** Its capabilities after the login: MOVE, UIDPLUS and SPECIAL-USE, which iCloud lacks but for UIDPLUS. */
+export const PROVIDER_CAPABILITIES: readonly string[] = Object.freeze([
+  'IMAP4rev1', 'SASL-IR', 'LITERAL+', 'UIDPLUS', 'MOVE', 'SPECIAL-USE', 'LIST-EXTENDED', 'CHILDREN', 'NAMESPACE', 'ENABLE', 'IDLE',
+]);
+
 export class ScriptedImapServer {
   private caps: string[] = [...ICLOUD_CAPABILITIES];
+  private greetingLine: string = ICLOUD_GREETING;
+  /** The one login the server accepts (S5a); null: every login, as before. */
+  private accepted: { readonly user: string; readonly password: string } | null = null;
+  /** The logins seen, in order: whether each was accepted, and the user name; never a password. */
+  readonly logins: { readonly user: string; readonly ok: boolean }[] = [];
   private boxes: Box[] = [];
   private planted: string[] = [];
   private readonly received: MailWorldCommand[] = [];
@@ -249,6 +264,24 @@ export class ScriptedImapServer {
 
   setCapabilities(caps: readonly string[]): void { this.caps = [...caps]; }
   capabilities(): readonly string[] { return [...this.caps]; }
+  /** S5a: the first line of every later connection. */
+  setGreeting(line: string): void { this.greetingLine = line; }
+  get greeting(): string { return this.greetingLine; }
+  /** S5a: accept only this login; any other AUTHENTICATE PLAIN is refused as a wrong password. */
+  acceptOnly(user: string, password: string): void { this.accepted = { user, password }; }
+  /** Judges and records one initial response (base64 of NUL user NUL password). */
+  judgeLogin(response: string): boolean {
+    let parts: string[] = [];
+    try {
+      parts = dec.decode(Uint8Array.from(atob(response), (c) => c.charCodeAt(0))).split('\0');
+    } catch {
+      parts = [];
+    }
+    const user = parts[1] ?? '';
+    const ok = this.accepted === null || (parts.length === 3 && user === this.accepted.user && parts[2] === this.accepted.password);
+    this.logins.push({ user, ok });
+    return ok;
+  }
   canaries(): readonly string[] { return [...this.planted]; }
   plant(...canaries: string[]): void { this.planted.push(...canaries); }
 
@@ -394,7 +427,7 @@ class Connection implements ByteTransport {
     this.readable = new ReadableStream<Uint8Array>({ start: (c) => { this.ctl = c; } });
     this.writable = new WritableStream<Uint8Array>({ write: (chunk) => this.onBytes(chunk), close: () => undefined });
     this.closed = new Promise<void>((r) => { this.resolveClosed = r; });
-    this.send(ICLOUD_GREETING);
+    this.send(this.w.greeting);
   }
 
   close(): Promise<void> {
@@ -475,7 +508,9 @@ class Connection implements ByteTransport {
     if (refusal !== null) return this.send(`${tag} ${refusal === 'no' ? 'NO' : 'BAD'} refused by the world`);
 
     switch (verb) {
-      case 'AUTHENTICATE': return this.send(`${tag} OK [CAPABILITY ${this.w.capabilities().join(' ')}] Authentication successful`);
+      case 'AUTHENTICATE':
+        if (!this.w.judgeLogin(/^PLAIN (\S+)$/i.exec(a.restOfText())?.[1] ?? '')) return this.send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed.`);
+        return this.send(`${tag} OK [CAPABILITY ${this.w.capabilities().join(' ')}] Authentication successful`);
       case 'CAPABILITY':
         this.send(`* CAPABILITY ${this.w.capabilities().join(' ')}`);
         return this.send(`${tag} OK CAPABILITY completed`);

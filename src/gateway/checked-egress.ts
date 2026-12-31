@@ -404,7 +404,11 @@ export function checkedEgress(egress: Egress, opts: CheckedEgressOptions): Egres
   };
 
   /** Copies what a davFetch is about to send (synchronous; may throw on a hostile request: caught by the caller). */
-  const davFacts = (req: DavHttpRequest): Facts | Line => {
+  const davFacts = (req: DavHttpRequest): Facts | Line | null => {
+    // S5a: a request signed in as another account is not one of iCloud's connectors' routes. The enforcing handle has
+    // already checked it against its own declaration and hosts, so it is not observed (iCloud's own login still is).
+    const login = req.login;
+    if (login !== undefined && login.account !== 'icloud') return null;
     const service = req.service as unknown;
     const method = req.method as unknown;
     if (typeof service !== 'string' || !own(DAV_CONNECTORS, service)) return { reason: 'connector_unknown', method };

@@ -44,11 +44,11 @@ import { BridgeError, defineConnector } from '../../gateway/kit';
 import type { CalendarCapability, ConnectorHandles, ConnectorImpl, HttpResponse } from '../../gateway/contract';
 import type { CalCreatedDto, CalendarConnector, CalendarEntryDto, CalPutDto, EventResourceDto } from '../../categories/calendar/dto';
 import {
-  CALENDAR_CONTENT_TYPE, CALENDAR_PROPFIND_BODY, calendarQueryBody, davText, etagFromHeader, GETETAG_BODY, ifMatchValue, parentCollection,
+  CALENDAR_CONTENT_TYPE, CALENDAR_OWNER_PROPFIND_BODY, CALENDAR_PROPFIND_BODY, calendarQueryBody, davText, etagFromHeader, GETETAG_BODY, ifMatchValue, parentCollection,
   toCalendarEntry, type CalendarEntry,
 } from '../../protocols/dav/caldav';
 import {
-  DAV_HOME_TTL_SEC, davHomeCacheKey, discoverHomeVia, multistatusCounted, withHomeVia, type DavHome, type DavPort, type DavPreset,
+  DAV_HOME_TTL_SEC, davHomeCacheKey, discoverHomeVia, isIcloudDavOrigin, multistatusCounted, withHomeVia, type DavHome, type DavPort, type DavPreset,
 } from '../../protocols/dav/connector-io';
 import { isValidPath, pathFromHref, resolveResourcePath, splitAbsoluteHref } from '../../protocols/dav/href';
 import { getetagOf, propOk, type DavResponse } from '../../protocols/dav/multistatus';
@@ -211,13 +211,21 @@ function createCaldav(h: ConnectorHandles<unknown>, preset: CaldavConnectorPrese
     return acquired;
   }
 
+  /** S5a: whether this preset marks a calendar of another principal as shared, and the listing body that asks for it. */
+  function ownerMarks(): boolean {
+    return davPreset().ownerMarksShared === true;
+  }
+  function calendarBody(): string {
+    return ownerMarks() ? CALENDAR_OWNER_PROPFIND_BODY : CALENDAR_PROPFIND_BODY;
+  }
+
   /** The old listCalendarsAt: the Depth-1 home listing, event calendars in server order, a repeated path dropped. */
   async function listAt(at: DavHome): Promise<CalendarEntryDto[]> {
-    const res = await davXml('home-list', 'PROPFIND', hostOf(at.origin), at.homePath, 1, CALENDAR_PROPFIND_BODY);
+    const res = await davXml('home-list', 'PROPFIND', hostOf(at.origin), at.homePath, 1, calendarBody());
     const out: CalendarEntryDto[] = [];
     const seen = new Set<string>();
     for (const r of multistatusOf('home-list', res).responses) {
-      const e = toCalendarEntry(at, r);
+      const e = toCalendarEntry(at, r, ownerMarks());
       if (e === null || seen.has(e.path)) continue;
       seen.add(e.path);
       out.push(entryDto(e, e.path));
@@ -260,13 +268,13 @@ function createCaldav(h: ConnectorHandles<unknown>, preset: CaldavConnectorPrese
   async function probeCalendar(calendar: string): Promise<CalendarEntryDto> {
     const at = await getHome();
     resolveResourcePath(at, calendar, 'calendar');
-    const res = await davXml('calendar-probe', 'PROPFIND', hostOf(at.origin), calendar, 0, CALENDAR_PROPFIND_BODY);
+    const res = await davXml('calendar-probe', 'PROPFIND', hostOf(at.origin), calendar, 0, calendarBody());
     const rs = multistatusOf('calendar-probe', res).responses;
     // A Depth-0 answer describes only the requested collection; a lone response whose href is spelled differently
     // (e.g. '@' vs '%40') is still that collection. Its href must pass the same validation; our path is kept.
     const exact = rs.find((r) => hrefNames(at, r, calendar));
     const match = exact ?? (rs.length === 1 ? rs[0] : undefined);
-    const e = match === undefined ? null : toCalendarEntry(at, match);
+    const e = match === undefined ? null : toCalendarEntry(at, match, ownerMarks());
     if (e === null) throw new BridgeError('not_found');
     return entryDto(e, calendar);
   }
@@ -337,8 +345,9 @@ function createCaldav(h: ConnectorHandles<unknown>, preset: CaldavConnectorPrese
  * The generic connector's discovery preset: service 'caldav', the entry URL from the binding's `root` setting (an https URL
  * on its declared host, without a port, whose path passes the path rules; `https://host` alone stands for `https://host/`;
  * anything else answers null), and an origin rule admitting that host and the binding's `extraHosts` only, exactly as
- * spelled (`https://` and the host, no port). No binding uses the generic connector in this step (P8); the conformance
- * suite runs it.
+ * spelled (`https://` and the host, no port). S5a, the accounts at other providers: a root that is a host alone asks
+ * `/.well-known/caldav` first; a calendar of another {DAV:}owner counts as shared. A root on Apple's own host is read as
+ * the iCloud preset reads it (the panel refuses Apple's hosts for such an account; only the conformance suite binds one).
  */
 function rootSettingDavPreset(settings: unknown): DavPreset | null {
   if (typeof settings !== 'object' || settings === null) return null;
@@ -358,6 +367,7 @@ function rootSettingDavPreset(settings: unknown): DavPreset | null {
     service: 'caldav',
     rootUrl: at.origin + at.path,
     originOk: (origin: string): boolean => typeof origin === 'string' && origin.startsWith('https://') && hosts.includes(hostOf(origin)),
+    ...(isIcloudDavOrigin('caldav', at.origin) ? {} : { ownerMarksShared: true, ...(at.path === '/' ? { wellKnownPath: '/.well-known/caldav' } : {}) }),
   };
 }
 

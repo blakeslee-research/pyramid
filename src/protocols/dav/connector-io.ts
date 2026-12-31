@@ -44,7 +44,7 @@ const HOME_LISTING_BODY: string = renderXml(el(NS.DAV, 'propfind', [el(NS.DAV, '
  */
 export interface DavPort {
   /**
-   * One PROPFIND on a declared route (`principal`, `home-set`, `home-list`): `host` one of the endpoint's declared hosts,
+   * One PROPFIND on a declared route (`principal`, `home-set`, `home-list`, `well-known`): `host` one of the endpoint's declared hosts,
    * or null for its entry host; `path` the raw path; the response's multistatus parsed with multistatusCounted (and its
    * skipped count reported, as above), and the absolute URL of the response returned after any redirects (relative hrefs
    * are resolved against it). Errors are the transport's, unchanged.
@@ -65,6 +65,14 @@ export interface DavPreset {
   readonly service: 'caldav' | 'carddav';
   readonly rootUrl: string;
   readonly originOk: (origin: string) => boolean;
+  /**
+   * S5a: `/.well-known/caldav` or `/.well-known/carddav` on the root's host, asked for the principal BEFORE the root URL
+   * (RFC 6764; its redirects are followed on the account's own hosts only). Set for a generic server typed as a host
+   * alone; any failure but a refused password then falls back to `rootUrl`. Absent: the root URL only, as before.
+   */
+  readonly wellKnownPath?: string;
+  /** S5a: a calendar whose {DAV:}owner is not the account's own principal counts as shared (generic servers). */
+  readonly ownerMarksShared?: boolean;
 }
 
 /** The discovery cache's lifetime, seconds (the old discovery.ts CACHE_TTL_SEC: 24 h). */
@@ -153,6 +161,62 @@ function firstPropHref(responses: readonly DavResponse[], clarkName: string): st
   return null;
 }
 
+/** One current-user-principal PROPFIND (Depth 0) and the principal it names, resolved against the answer's final URL. */
+async function principalAt(port: DavPort, preset: DavPreset, route: string, host: string, path: string): Promise<{ origin: string; path: string }> {
+  const res = await port.propfind(route, host, path, 0, PRINCIPAL_BODY);
+  const href = firstPropHref(res.responses, D('current-user-principal'));
+  if (href === null) throw bad('principal_missing');
+  return locate(href, res.finalUrl, preset);
+}
+
+/**
+ * The principal. Without `wellKnownPath`: the root URL, as before. With it (S5a): `/.well-known/…` first; when that fails
+ * for any reason but a refused password (or an open breaker, or an account that is switched off), the root URL. When both
+ * fail and the first was a redirect to a host the account does not list, that is the error: it says what to add.
+ */
+async function findPrincipal(port: DavPort, preset: DavPreset, host: string, rootPath: string): Promise<{ origin: string; path: string }> {
+  if (preset.wellKnownPath === undefined) return principalAt(port, preset, 'principal', host, rootPath);
+  try {
+    return await principalAt(port, preset, 'well-known', host, preset.wellKnownPath);
+  } catch (first) {
+    if (first instanceof BridgeError && (first.code === 'upstream_auth_failed' || first.code === 'circuit_open' || first.code === 'disabled')) throw first;
+    try {
+      return await principalAt(port, preset, 'principal', host, rootPath);
+    } catch (e) {
+      // Each throw is of an error caught around it, never of a chosen value: the closed error scan reads these.
+      if (first instanceof BridgeError && first.detail.reason === 'redirect_rejected') throw first;
+      throw e;
+    }
+  }
+}
+
+/** One address book of a home: its path and its display name (else its last path segment), at most 200 characters. */
+export interface DavAddressBook { readonly path: string; readonly name: string }
+
+/**
+ * The address books of a CardDAV home: the Depth-1 `home-list` PROPFIND, and every collection typed addressbook whose href
+ * the preset admits and that lies strictly inside the home, in server order.
+ */
+export async function addressBooksVia(port: DavPort, preset: DavPreset, home: { readonly origin: string; readonly homePath: string }):
+  Promise<readonly DavAddressBook[]> {
+  const listing = await port.propfind('home-list', hostOf(home.origin), home.homePath, 1, HOME_LISTING_BODY);
+  const out: DavAddressBook[] = [];
+  for (const r of listing.responses) {
+    if (!hasResourceType(r, `{${NS.CARDDAV}}addressbook`)) continue;
+    let loc: { origin: string; path: string };
+    try {
+      loc = locate(r.href, home.origin + home.homePath, preset);
+    } catch {
+      continue;
+    }
+    if (loc.origin !== home.origin || !loc.path.endsWith('/') || !loc.path.startsWith(home.homePath) || loc.path === home.homePath) continue;
+    const display = propOk(r, D('displayname'))?.text.trim() ?? '';
+    const segment = loc.path.slice(0, -1).split('/').pop() ?? '';
+    out.push({ path: loc.path, name: (display.length > 0 ? display : segment).slice(0, 200) });
+  }
+  return out;
+}
+
 /** discovery.ts discoverFresh over the port: the same requests, bodies, depths, validation and errors. */
 async function discoverFresh(port: DavPort, preset: DavPreset): Promise<DavHome> {
   const service = preset.service;
@@ -161,11 +225,8 @@ async function discoverFresh(port: DavPort, preset: DavPreset): Promise<DavHome>
   const entry = splitAbsoluteHref(preset.rootUrl);
   if (entry === null || !isValidPath(entry.path) || entry.origin.includes(':', 6)) throw new BridgeError('internal');
 
-  // 1. current-user-principal on the service root.
-  const root = await port.propfind('principal', hostOf(entry.origin), entry.path, 0, PRINCIPAL_BODY);
-  const principalHref = firstPropHref(root.responses, D('current-user-principal'));
-  if (principalHref === null) throw bad('principal_missing');
-  const principal = locate(principalHref, root.finalUrl, preset);
+  // 1. current-user-principal: on /.well-known first when the preset names it (S5a), else on the service root.
+  const principal = await findPrincipal(port, preset, hostOf(entry.origin), entry.path);
 
   // 2. The home set on the principal.
   const homeProp = service === 'caldav' ? `{${NS.CALDAV}}calendar-home-set` : `{${NS.CARDDAV}}addressbook-home-set`;
@@ -179,19 +240,7 @@ async function discoverFresh(port: DavPort, preset: DavPreset): Promise<DavHome>
   // 3. CardDAV: the address book collection inside the home.
   let collectionPath: string | null = null;
   if (service === 'carddav') {
-    const listing = await port.propfind('home-list', hostOf(home.origin), home.path, 1, HOME_LISTING_BODY);
-    const candidates: string[] = [];
-    for (const r of listing.responses) {
-      if (!hasResourceType(r, `{${NS.CARDDAV}}addressbook`)) continue;
-      let loc: { origin: string; path: string };
-      try {
-        loc = locate(r.href, home.origin + home.path, preset);
-      } catch {
-        continue;
-      }
-      if (loc.origin !== home.origin || !loc.path.endsWith('/') || !loc.path.startsWith(home.path) || loc.path === home.path) continue;
-      candidates.push(loc.path);
-    }
+    const candidates = (await addressBooksVia(port, preset, { origin: home.origin, homePath: home.path })).map((b) => b.path);
     collectionPath = candidates.find((x) => x.endsWith('/card/')) ?? candidates[0] ?? null;
     if (collectionPath === null) throw new BridgeError('not_found', { reason: 'addressbook_missing' });
   }

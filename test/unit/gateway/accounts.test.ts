@@ -443,10 +443,15 @@ import {
   FORMER_LINKED_VARS, STRONG_KEY, WORKED_EXAMPLE, WORKED_EXAMPLE_SECRETS, clone, panelAccount, panelApps, panelDoc, panelSnapshot,
 } from '../config/helpers';
 import {
-  accountKindOf, accountsListView, bindingDetailsWith, bindingStatus, bindingStatuses, bindingStatusesWith, opEnabled, restAccountOf,
-  restStatusHint, visibleBindings, type GrantView, type StatusReads, type VisibleBinding,
+  accountDeps, accountKindOf, accountsListView, bindingDetailsWith, bindingStatus, bindingStatuses, bindingStatusesWith, isProviderBinding, opEnabled,
+  providerStatusHint, restAccountOf, restStatusHint, sessionAccountOf, visibleBindings, type GrantView, type StatusReads, type VisibleBinding,
 } from '../../../src/gateway/accounts';
-import { withSettings } from '../../../src/core/config';
+import { accountConfig, withSettings } from '../../../src/core/config';
+import { BridgeError } from '../../../src/core/errors';
+import { ICLOUD_PANEL_LOGIN } from '../../../src/core/provider-endpoints';
+import type { ProviderAccountDef } from '../../../src/settings/provider-doc';
+import { PROVIDER_DAV, providerDef } from '../../fakes/fake-providers';
+import { createTestDeps } from '../../fakes/test-deps';
 import type { AccountHealth, LinkInfo } from '../../../src/core/state';
 import type { PanelAccount } from '../../../src/settings/doc';
 import { FakeClock, FakeState } from '../../fakes/fake-state';
@@ -910,5 +915,146 @@ describe('D6b bindingStatus and accountsListView', () => {
     expect(school.tags).toEqual(['school']);
     const none = await accountsListView({ ...d, state }, { tags: ['nope'] }, undefined, caps);
     expect(none).toEqual({ accounts: [], tags: [] });
+  });
+});
+
+// =====================================================================================================================
+// S5a: accounts at other providers
+
+const PREF = (id: string): string => `acct:${id}:0123456789ab`;
+const pdef = (id: string, over: Partial<ProviderAccountDef> = {}): ProviderAccountDef => providerDef({ passwordRef: PREF(id), ...PROVIDER_DAV, ...over });
+
+function providerWorld(accounts: Record<string, ProviderAccountDef>, o: { env?: Record<string, unknown>; icloudPassword?: boolean } = {}): { env: Env; cfg: Config } {
+  const env = testEnv({ LINKED_TOKEN_KEY: STRONG_KEY, ...(o.env ?? {}) } as Partial<Env>);
+  const items = { accounts, icloudPassword: o.icloudPassword === true ? { ref: PREF('icloud') } : null };
+  return { env, cfg: withSettings(parseConfig(env), panelSnapshot(panelDoc({ extra: { providers: { minReader: 1, items } } }))) };
+}
+
+describe('S5a: provider bindings, session accounts and deps', () => {
+  it('visibleBindings: up to three bindings per account; ops = switch ∧ policy ∧ family ∧ the deployment\'s switch', () => {
+    const d = providerWorld({ fastmail: pdef('fastmail'), ro: pdef('ro', { user: 'r@example.org', address: 'r@example.org', readOnly: true }), off: pdef('off', { user: 'o@example.org', address: 'o@example.org', enabled: false }) });
+    expect(visibleBindings(d, ALL).map(keyOf).slice(3)).toEqual(['fastmail/mail', 'fastmail/calendar', 'fastmail/contacts', 'ro/mail', 'ro/calendar', 'ro/contacts']);
+    const ops = (x: { env: Env; cfg: Config }, id: string, c: 'mail' | 'calendar' | 'contacts') => visibleBindings(x, ALL, c).find((v) => v.account === id)!.ops;
+    expect(ops(d, 'fastmail', 'mail')).toEqual({ read: true, write: true, send: true });
+    expect(ops(d, 'fastmail', 'calendar')).toEqual({ read: true, write: true, send: false });
+    expect(ops(d, 'ro', 'mail')).toEqual({ read: true, write: false, send: false });
+    const capped = providerWorld({ fastmail: pdef('fastmail') }, { env: { CAP_MAIL_SEND: 'false', CAP_CALENDAR_WRITE: 'false', CAP_CONTACTS_READ: 'false' } });
+    expect(ops(capped, 'fastmail', 'mail')).toEqual({ read: true, write: true, send: false });
+    expect(ops(capped, 'fastmail', 'calendar')).toEqual({ read: true, write: false, send: false });
+    expect(ops(capped, 'fastmail', 'contacts')).toEqual({ read: false, write: false, send: false });
+    const weak = providerWorld({ fastmail: pdef('fastmail') }, { env: { LINKED_TOKEN_KEY: 'short' } });
+    expect(ops(weak, 'fastmail', 'mail')).toEqual({ read: false, write: false, send: false });
+    // Asked over the account's own Config the answer is the request's.
+    expect(visibleBindings({ env: d.env, cfg: accountConfig(d.cfg, 'fastmail')! }, ALL)).toEqual(visibleBindings(d, ALL));
+  });
+
+  it('isProviderBinding: the panel\'s provider accounts only; their mail ids are of the IMAP family', () => {
+    const d = providerWorld({ fastmail: pdef('fastmail') });
+    expect(visibleBindings(d, ALL).filter(isProviderBinding).map(keyOf)).toEqual(['fastmail/mail', 'fastmail/calendar', 'fastmail/contacts']);
+    expect(accountKindOf(visibleBindings(d, ALL))('fastmail')).toBe('icloud');
+    // A password account of the config file is not one, and stays off.
+    const file = visibleBindings(declared(), ALL).filter((v) => v.account === 'fastmail');
+    expect(file.length).toBeGreaterThan(0);
+    for (const v of file) {
+      expect(isProviderBinding(v)).toBe(false);
+      expect(v.ops).toEqual({ read: false, write: false, send: false });
+    }
+  });
+
+  it('sessionAccountOf: servers and names from the login object, two leases, no Worker secret; icloud is icloudSessionAccount\'s', () => {
+    const d = providerWorld({ fastmail: pdef('fastmail', { smtpUser: 'alice-smtp', user: 'alice', mail: { ...providerDef().mail!, folders: { junk: 'Bulk' } } }) });
+    const a = sessionAccountOf(d, 'fastmail')!;
+    expect(a).toEqual({ id: 'fastmail', address: 'alice@example.org', imapUser: 'alice', smtpUser: 'alice-smtp', secret: null, login: accountConfig(d.cfg, 'fastmail')!.account!.login,
+      maxLeases: 2, overrides: { junk: 'Bulk' }, wideFolderNames: true, writable: true });
+    expect(a.login).toBe(accountConfig(d.cfg, 'fastmail')!.account!.login);
+    expect(sessionAccountOf({ env: d.env, cfg: accountConfig(d.cfg, 'fastmail')! }, 'fastmail')).toEqual(a);
+    expect(sessionAccountOf(d, 'icloud')).toEqual(icloudSessionAccount(d));
+    // Today's descriptor, without a new property, while the owner stored no iCloud password.
+    expect(Object.keys(icloudSessionAccount(d)!)).toEqual(['id', 'address', 'imapUser', 'smtpUser', 'secret', 'maxLeases', 'overrides', 'writable']);
+    expect(icloudSessionAccount(d)!.secret).toBe('APPLE_APP_PASSWORD');
+    for (const id of ['nobody', '', 'work']) expect(sessionAccountOf(d, id), id).toBeNull();
+    expect(sessionAccountOf(providerWorld({ fastmail: pdef('fastmail', { mail: null }) }), 'fastmail')).toBeNull();
+    expect(sessionAccountOf(providerWorld({ fastmail: pdef('fastmail', { enabled: false }) }), 'fastmail')).toBeNull();
+    expect(sessionAccountOf(providerWorld({ fastmail: pdef('fastmail', { readOnly: false, mail: { ...providerDef().mail!, ops: { read: true, write: false, send: false } } }) }), 'fastmail')!.writable).toBe(false);
+  });
+
+  it('icloud with its password on the panel: the login object, and no Worker secret beside it', () => {
+    const a = icloudSessionAccount(providerWorld({}, { icloudPassword: true }))!;
+    expect(a.login).toBe(ICLOUD_PANEL_LOGIN);
+    expect(a.secret).toBeNull();
+    expect(a.wideFolderNames).toBeUndefined();
+  });
+
+  it('accountDeps: icloud is the same object; a provider account changes the Config alone; the mail filter travels, a missing one stays missing', () => {
+    const d = providerWorld({ fastmail: pdef('fastmail') });
+    const t = createTestDeps();
+    const deps = { ...t.deps, env: d.env, cfg: d.cfg, mailFilter: null };
+    expect(accountDeps(deps, 'icloud')).toBe(deps);
+    const own = accountDeps(deps, 'fastmail');
+    expect(own.cfg).toBe(accountConfig(d.cfg, 'fastmail'));
+    for (const k of ['env', 'log', 'state', 'egress', 'now', 'mailFilter'] as const) expect(own[k], k).toBe(deps[k]);
+    expect(accountDeps(own, 'fastmail')).toBe(own);
+    expect(accountDeps(own, 'icloud').cfg).toBe(d.cfg);
+    const { mailFilter: _none, ...without } = deps;
+    expect('mailFilter' in accountDeps(without as typeof deps, 'fastmail')).toBe(false);
+    for (const id of ['nobody', 'constructor']) expect(() => accountDeps(deps, id), id).toThrow(BridgeError);
+  });
+});
+
+describe('S5a: the status of provider accounts and of iCloud with a panel password', () => {
+  const caps = (c: string): readonly string[] => [`cap:${c}`];
+  const statusIn = async (d: { env: Env; cfg: Config }, state: FakeState, account: string): Promise<string> =>
+    bindingStatus({ ...d, state }, visibleBindings(d, ALL, 'mail').find((v) => v.account === account)!);
+
+  it('config_problem, password_missing, circuit_open, password_rejected, ok: the first that applies, per account', async () => {
+    const d = providerWorld({ fastmail: pdef('fastmail'), other: pdef('other', { user: 'o@example.org', address: 'o@example.org' }) });
+    const weak = providerWorld({ fastmail: pdef('fastmail') }, { env: { LINKED_TOKEN_KEY: 'short' } });
+    const state = new FakeState();
+    expect(await statusIn(weak, state, 'fastmail')).toBe('config_problem');
+    expect(await statusIn(d, state, 'fastmail')).toBe('password_missing');
+    await state.secretPut(PREF('fastmail'), SEALED);
+    await state.secretPut(PREF('other'), SEALED);
+    expect(await statusIn(d, state, 'fastmail')).toBe('ok');
+    await state.noteAuthFor('fastmail', 'failed', 'f'.repeat(16));
+    expect(await statusIn(d, state, 'fastmail')).toBe('password_rejected');
+    for (let i = 0; i < 2; i++) await state.noteAuthFor('fastmail', 'failed', 'f'.repeat(16));
+    expect(await statusIn(d, state, 'fastmail')).toBe('circuit_open');
+    expect(await statusIn(d, state, 'other')).toBe('ok');
+    expect(await statusIn(d, state, 'icloud')).toBe('ok');
+  });
+
+  it('iCloud: password_missing when the panel\'s password is not there or cannot be opened; without one nothing new is read', async () => {
+    const set = providerWorld({}, { icloudPassword: true });
+    const state = new FakeState();
+    expect(await statusIn(set, state, 'icloud')).toBe('password_missing');
+    await state.secretPut(PREF('icloud'), SEALED);
+    expect(await statusIn(set, state, 'icloud')).toBe('ok');
+    expect(await statusIn(providerWorld({}, { icloudPassword: true, env: { LINKED_TOKEN_KEY: 'short' } }), state, 'icloud')).toBe('password_missing');
+    const plain = new FakeState();
+    const env = testEnv();
+    expect(await statusIn({ env, cfg: parseConfig(env) }, plain, 'icloud')).toBe('ok');
+    expect(plain.calls.map((c) => c.method)).toEqual(['getControl']);
+  });
+
+  it('reads the caller supplies without secretNames judge no missing password; one listing and one health read serve every binding', async () => {
+    const d = providerWorld({ fastmail: pdef('fastmail'), other: pdef('other', { user: 'o@example.org', address: 'o@example.org' }) });
+    const state = new FakeState();
+    const vbs = visibleBindings(d, ALL).filter(isProviderBinding);
+    expect(await bindingStatusesWith(d, vbs, readsOf(state))).toEqual(vbs.map(() => 'ok'));
+    await state.secretPut(PREF('fastmail'), SEALED);
+    state.calls.length = 0;
+    expect(await bindingStatuses({ ...d, state }, vbs)).toEqual(['ok', 'ok', 'ok', 'password_missing', 'password_missing', 'password_missing']);
+    expect([state.callCount('secretList'), state.callCount('healthFor')]).toEqual([1, 1]);
+  });
+
+  it('accountsListView: the connector, the access, the status and a plain hint; no server or user name anywhere', async () => {
+    const d = providerWorld({ fastmail: pdef('fastmail', { draftOnly: true, user: 'alice-login', calendar: null, contacts: null }) });
+    const v = await accountsListView({ ...d, state: new FakeState() }, ALL, 'mail', caps);
+    expect(v.accounts[1]).toEqual({ account: 'fastmail', label: 'Fastmail', status: 'password_missing', categories: { mail: {
+      tags: ['personal'], connector: 'imap', access: 'read-write-draft', capabilities: ['cap:imap'], status: 'password_missing', hint: providerStatusHint('password_missing'),
+    } } });
+    expect(JSON.stringify(v)).not.toMatch(/example\.org|example\.net|alice|acct:/);
+    for (const s of ['config_problem', 'password_missing', 'password_rejected', 'circuit_open'] as const) expect(providerStatusHint(s)!, s).toMatch(/owner page/);
+    expect(providerStatusHint('ok')).toBeNull();
   });
 });

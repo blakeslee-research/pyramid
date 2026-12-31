@@ -2,7 +2,7 @@
 // own, a document that is not version 1 fails closed everywhere, and nothing ever throws.
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SWITCHES, EMPTY_VIEW, FAIL_CLOSED } from '../../../src/settings/doc';
-import { failClosedFor, parseStoredDoc, validateDoc } from '../../../src/settings/validate';
+import { failClosedFor, parseStoredDoc, storedSignInIds, validateDoc } from '../../../src/settings/validate';
 import { panelAccount, panelApps, panelDoc } from '../config/helpers';
 
 const POLICY = { outboundAllowlist: ['boss@example.com'], dailyCaps: { send: 5 }, writableSharedCalendars: [] };
@@ -80,7 +80,7 @@ describe('the section rule', () => {
     }
   });
 
-  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web'] as const)(
+  it.each(['apps', 'accounts', 'icloud', 'policy', 'tools', 'mailFilter', 'web', 'providers'] as const)(
     'A-5: a valid shell whose items is null or absent makes %s unreadable, with its problem (never fail-closed silently)', (section) => {
       for (const sec of [{ minReader: 1, items: null }, { minReader: 1 }]) {
         const v = validateDoc({ v: 1, sections: { [section]: sec } });
@@ -103,6 +103,22 @@ describe('the section rule', () => {
     // With no apps section at all, every account is dropped.
     const none = validateDoc(panelDoc({ accounts: [panelAccount('a1', 'ms')] }));
     expect(none.view.accounts).toEqual([]);
+  });
+
+  it('S5a: a bad provider account is dropped alone; an unreadable providers section leaves the rest and gives no account', () => {
+    const v = validateDoc(panelDoc({ policy: POLICY, extra: { providers: { minReader: 1, items: { accounts: { box: { broken: true } }, icloudPassword: null } } } }));
+    expect(v.view.providers).toEqual({ accounts: [], icloudPassword: false, failClosed: false });
+    expect(v.problems).toEqual([{ code: 'provider_account_dropped', section: 'providers', account: 'box', field: 'label', reason: 'shape' }]);
+    expect(v.view.policy).toEqual(POLICY);
+    const none = validateDoc(panelDoc({ policy: POLICY, extra: { providers: { minReader: 2, items: { accounts: {}, icloudPassword: null } } } }));
+    expect(none.view.providers).toEqual(FAIL_CLOSED.providers);
+    expect(none.view.policy).toEqual(POLICY);
+    expect([...none.present].sort()).toEqual(['policy', 'providers']);
+  });
+
+  it('S5a: storedSignInIds reads every id leniently, whatever else is wrong with the section', () => {
+    expect([...storedSignInIds({ minReader: 9, items: [{ id: 'a1' }, { id: 5 }, null, { id: 'a2', app: 'gone' }] })]).toEqual(['a1', 'a2']);
+    for (const sec of [undefined, null, 'x', {}, { items: {} }]) expect(storedSignInIds(sec).size).toBe(0);
   });
 
   it('unknown sections are kept in the doc and ignored in the view', () => {
@@ -133,8 +149,9 @@ describe('never throws', () => {
 
   it('failClosedFor gives the default of each named section only', () => {
     // F1: the mail filter is a section like the others; `cause` says why it cannot be applied.
-    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null });
+    expect(failClosedFor(['icloud'])).toEqual({ apps: null, accounts: null, icloud: FAIL_CLOSED.icloud, policy: null, tools: null, mailFilter: null, web: null, providers: null });
     expect(failClosedFor([])).toEqual(EMPTY_VIEW);
+    expect(failClosedFor(['providers'], 'settings')).toEqual({ ...EMPTY_VIEW, providers: FAIL_CLOSED.providers });
     expect(failClosedFor(['mailFilter'])).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'section' } });
     expect(failClosedFor(['mailFilter'], 'settings')).toEqual({ ...EMPTY_VIEW, mailFilter: { state: 'unreadable', cause: 'settings' } });
     expect(failClosedFor([], 'settings')).toEqual(EMPTY_VIEW);

@@ -741,7 +741,11 @@ describe('mail dto: the closed connector error vocabulary (thrown, and as update
       'too_large|linked_request',
       // S4: raised by the web egress (createWebEgress, in the same file) for a web tool's request; no connector holds it
       // (AppDeps.webEgress, pinned by the source scan).
-      'disabled|web_host_refused', 'disabled|web_key_missing']);
+      'disabled|web_host_refused', 'disabled|web_key_missing',
+      // S5a: a session gate of an account whose password is stored on the owner page (openLogin, before anything is
+      // contacted; the egress raises the same for DAV). The core passes it by identity, as read_only (tool-layer.test.ts
+      // pins the tool's answer).
+      'disabled|account_password_missing']);
     const pairs = new Set<string>();
     for (const f of files) {
       const src = SRC_FILES.get(f);

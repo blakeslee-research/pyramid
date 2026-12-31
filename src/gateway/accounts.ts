@@ -7,15 +7,23 @@
 //  - the secret is named, never read (the binding's secret name; the session asks the secrets broker at login);
 //  - at most binding.settings.maxConnections IMAP leases; the mailbox overrides are binding.settings.mailboxOverrides.
 // The address and the writability still come from the Config, as before. No secret value is ever held here.
+//
+// S5a: ACCOUNTS AT OTHER PROVIDERS. sessionAccountOf(deps, id) gives the descriptor of `icloud` (as above) or of a provider
+// account (a panel account whose bindings name a sealed password, isProviderBinding). A provider account's servers, user
+// names and password all come from ONE object, its `login` (PasswordOwner): the session hands it to the egress for the socket
+// and to the secrets broker for the password. `icloud` has a `login` too when the owner stored its password on the panel.
+// accountDeps(deps, id) is what the category code of that account runs over: the same deps with the account's own Config.
 import { connectorSpec } from '../config/connectors';
 import { getGatewayConfigFor } from '../config/load';
 import { isPanelOAuthApp, type GatewayBinding, type GatewayConfig } from '../config/schema';
-import type { Config, Family, MailboxRole } from '../core/config';
+import { accountConfig, modelConfigOf, type Config, type Family, type MailboxRole } from '../core/config';
 import type { Env } from '../core/env';
 import type { AppDeps } from '../core/context';
+import { BridgeError } from '../core/errors';
 import type { MailAccountKind } from '../core/ids';
 import { freeze, hasOwn, isArray } from '../core/intrinsics';
 import { policyForBinding, type EffectivePolicy } from '../core/policy';
+import type { PasswordOwner } from '../core/provider-endpoints';
 import { stateCall, type AccountHealth, type LinkInfo } from '../core/state';
 import type { AccountId, CategoryName, OpClass, Tag } from './contract';
 import type { AccountKindOf } from './ids';
@@ -34,12 +42,19 @@ export interface SessionAccount {
   readonly imapUser: string;
   /** The SMTP AUTH name. */
   readonly smtpUser: string;
-  /** The NAME of the secret the session reads at login, never its value. */
-  readonly secret: SessionSecretName;
+  /** The NAME of the Worker secret the session reads at login, never its value; null when `login` says where the password is. */
+  readonly secret: SessionSecretName | null;
+  /** S5a: not null for a provider account, and for `icloud` when its password is stored on the panel. This one object decides
+   *  the host the session connects to AND the password it signs in with. Absent or null: iCloud's pinned hosts and `secret`
+   *  (the property is then not set at all, so today's descriptor keeps its exact shape). */
+  readonly login?: PasswordOwner | null;
   /** At most this many concurrent IMAP sessions (leases) for this account. */
   readonly maxLeases: 1 | 2 | 3;
   /** Role → mailbox name overrides (folder resolution). */
   readonly overrides: Readonly<Partial<Record<MailboxRole, string>>>;
+  /** S5a: the generic IMAP connector's accounts: a role no flag tells is looked up in the wider name table
+   *  (src/protocols/imap/folders.ts). Absent for iCloud's connector, the deployment's account and a further one alike. */
+  readonly wideFolderNames?: true;
   /**
    * Whether a write session may ever be needed: a mail write or send family is effective (sends append the Sent copy,
    * and the send fallback saves a draft). The binding policy's read-only switch is checked separately by the session
@@ -71,7 +86,9 @@ function bindingSessionAccount(cfg: Config, mail: MailConfig, b: GatewayBinding)
     address: mail.address,
     imapUser: b.username,
     smtpUser: b.smtpUsername ?? b.username,
-    secret: 'APPLE_APP_PASSWORD',
+    // S5a: the panel's password wins over the Worker secret, and is then the only one this session may use.
+    secret: cfg.icloudLogin != null ? null : 'APPLE_APP_PASSWORD',
+    ...(cfg.icloudLogin != null ? { login: cfg.icloudLogin } : {}),
     maxLeases: max,
     overrides: overrides as Readonly<Partial<Record<MailboxRole, string>>>,
     writable: e['mail.write'] === true || e['mail.send'] === true,
@@ -88,7 +105,7 @@ function bindingSessionAccount(cfg: Config, mail: MailConfig, b: GatewayBinding)
  * The model is the one getGatewayConfigFor gives for `deps.cfg` (memoized per Config object, so no per-call validation).
  */
 export function icloudSessionAccount(deps: { readonly env: Env; readonly cfg: Config }): SessionAccount | null {
-  const cfg = deps.cfg;
+  const cfg = modelConfigOf(deps.cfg);
   if (cfg.mail === null) return null;
   let binding: GatewayBinding | undefined;
   try {
@@ -98,6 +115,72 @@ export function icloudSessionAccount(deps: { readonly env: Env; readonly cfg: Co
     binding = undefined;
   }
   return binding === undefined ? null : bindingSessionAccount(cfg, cfg.mail, binding);
+}
+
+// =====================================================================================================================
+// S5a: accounts at other providers
+
+/** The prefix of a sealed account password's name (`acct:<account>:<12 hex>`, src/core/secrets.ts). No Worker secret name can
+ *  start so (SecretNameZ is upper case), so it tells a panel provider account from everything the config file declares. */
+const PASSWORD_REF_PREFIX = 'acct:';
+
+function isProviderSecret(account: string, secret: string | null): boolean {
+  return account !== LEGACY_ICLOUD && typeof secret === 'string' && secret.startsWith(`${PASSWORD_REF_PREFIX}${account}:`);
+}
+
+/** Whether `vb` belongs to an account at another provider, declared on the panel (its password sealed there). False for
+ *  iCloud, Google and Microsoft accounts, and for a password account of the config file. */
+export function isProviderBinding(vb: VisibleBinding): boolean {
+  return vb !== null && typeof vb === 'object' && isProviderSecret(vb.account, vb.binding.secret);
+}
+
+/**
+ * The session descriptor of `account`: `icloud` as icloudSessionAccount gives it, or a provider account with a mail service.
+ * Null (fail closed: the session answers a bare `disabled` before any network or storage call): no such account, no mail
+ * service, or a binding that does not agree with the account's login object (connector, user names). `deps.cfg` may be the
+ * request's Config or a scoped one.
+ */
+export function sessionAccountOf(deps: { readonly env: Env; readonly cfg: Config }, account: string): SessionAccount | null {
+  if (account === LEGACY_ICLOUD) return icloudSessionAccount(deps);
+  const cfg = accountConfig(deps.cfg, account);
+  if (cfg === null || cfg.account === null || cfg.mail === null) return null;
+  const login = cfg.account.login;
+  const e = login.endpoints;
+  if (e.mail === null) return null;
+  let b: GatewayBinding | undefined;
+  try {
+    b = getGatewayConfigFor(deps.env, cfg).accounts.find((a) => a.id === account)?.services.mail;
+  } catch {
+    b = undefined;
+  }
+  if (b === undefined || !isProviderSecret(account, b.secret) || b.connector !== (e.kind === 'icloud' ? 'icloud-mail' : 'imap')
+    || b.username !== e.user || b.smtpUsername !== e.smtpUser) {
+    return null;
+  }
+  return Object.freeze({
+    id: account,
+    address: cfg.mail.address,
+    imapUser: e.user,
+    smtpUser: e.smtpUser ?? e.user,
+    secret: null,
+    login,
+    maxLeases: DEFAULT_MAX_LEASES,
+    overrides: cfg.mailboxOverrides,
+    ...(b.connector === 'imap' ? { wideFolderNames: true as const } : {}),
+    writable: cfg.effective['mail.write'] === true || cfg.effective['mail.send'] === true,
+  });
+}
+
+/**
+ * What the category code of `account` runs over: `deps` with the account's own Config (src/core/config.ts accountConfig) and
+ * everything else the same object (state, egress, log, clock, and `mailFilter`: copied when it is there, absent when it is not,
+ * so a missing filter is refused below and never served unfiltered). `icloud` answers `deps` ITSELF. An account that is not a
+ * provider account → disabled.
+ */
+export function accountDeps(deps: AppDeps, account: string): AppDeps {
+  const cfg = accountConfig(deps.cfg, account);
+  if (cfg === null) throw new BridgeError('disabled');
+  return cfg === deps.cfg ? deps : { ...deps, cfg };
 }
 
 // =====================================================================================================================
@@ -144,7 +227,9 @@ export interface VisibleBinding {
 /** A binding's status (C§10). `app_credentials_rejected` (S2 fix pass): Google and Microsoft accounts whose provider last
  *  refused the panel APP's client id or secret (fixed on the Provider apps page, not by signing in again). */
 export type BindingStatus = 'ok' | 'not_linked' | 'app_credentials_rejected' | 'relink_required' | 'insufficient_scope' | 'circuit_open'
-  | 'config_problem';
+  | 'config_problem'
+  // S5a, password accounts of the panel: no stored password (or, for iCloud, one that cannot be opened); the server refused it last.
+  | 'password_missing' | 'password_rejected';
 
 /** accounts_list's `access` (after policy). */
 export type BindingAccess = 'read-only' | 'read-write' | 'read-write-send' | 'read-write-draft';
@@ -157,7 +242,8 @@ export interface AccountsListCategory {
   readonly capabilities: readonly string[];
   /** Present only when not 'ok'. */
   readonly status?: BindingStatus;
-  /** Google and Microsoft accounts only, beside a status that is not ok: what the owner must do (restStatusHint). */
+  /** Beside a status that is not ok: what the owner must do. Google and Microsoft accounts (restStatusHint) and accounts at
+   *  other providers (providerStatusHint); iCloud's only for a panel password that is missing. */
   readonly hint?: string;
 }
 
@@ -198,9 +284,23 @@ function legacyFamily(connector: string, op: OpClass): { readonly family: Family
   }
 }
 
-/** Whether (connector, op)'s legacy family is on in `cfg` (see legacyFamily). */
-function familyOn(cfg: Pick<Config, 'effective' | 'flags'>, connector: string, op: OpClass): boolean {
-  const f = legacyFamily(connector, op);
+/**
+ * S5a: the same for a provider account's binding (isProviderSecret), by its category, whatever its connector: the `other.*`
+ * family (on while an enabled provider account has that service, LINKED_TOKEN_KEY is strong and the category's CAP_*_READ is
+ * on), and for a write or a send the deployment's own switch as the ceiling. A password account of the config file has none.
+ */
+function providerFamily(category: CategoryName, op: OpClass): { readonly family: Family; readonly ceiling: Family | null } | null {
+  switch (category) {
+    case 'mail': return { family: 'other.mail.read', ceiling: op === 'read' ? null : op === 'write' ? 'mail.write' : 'mail.send' };
+    case 'calendar': return op === 'send' ? null : { family: 'other.calendar.read', ceiling: op === 'read' ? null : 'calendar.write' };
+    case 'contacts': return op === 'send' ? null : { family: 'other.contacts.read', ceiling: op === 'read' ? null : 'contacts.write' };
+    default: return null;
+  }
+}
+
+/** Whether the legacy family of `account`'s binding `b` for `op` is on in `cfg` (see legacyFamily and providerFamily). */
+function familyOn(cfg: Pick<Config, 'effective' | 'flags'>, account: string, b: GatewayBinding, op: OpClass): boolean {
+  const f = isProviderSecret(account, b.secret) ? providerFamily(b.category, op) : legacyFamily(b.connector, op);
   if (f === null || cfg.effective[f.family] !== true) return false;
   return f.ceiling === null || cfg.flags[f.ceiling] === true;
 }
@@ -216,9 +316,10 @@ export function restKindOfConnector(connector: string): RestKind | null {
   return connector === 'graph-mail' ? 'm365' : connector === 'gmail-mail' ? 'gmail' : null;
 }
 
-/** The mail account KIND of a mail connector (which first-format message ids its account uses), or null. */
+/** The mail account KIND of a mail connector (which first-format message ids its account uses), or null. 'icloud' names the
+ *  IMAP id family (`m1.`), which every IMAP account uses. */
 export function mailKindOfConnector(connector: string): MailAccountKind | null {
-  return connector === 'icloud-mail' ? 'icloud' : restKindOfConnector(connector);
+  return connector === 'icloud-mail' || connector === 'imap' ? 'icloud' : restKindOfConnector(connector);
 }
 
 /**
@@ -279,6 +380,7 @@ export function visibleBindings(deps: Pick<AppDeps, 'env' | 'cfg'>, grant: Grant
     return freeze([] as VisibleBinding[]);
   }
   if (model.mode !== 'synthesized' && model.mode !== 'declared') return freeze([] as VisibleBinding[]);
+  const families = modelConfigOf(deps.cfg);   // the request's families, also when asked over one account's Config
   const out: VisibleBinding[] = [];
   for (const a of model.accounts) {
     for (const c of CATEGORY_ORDER) {
@@ -295,7 +397,7 @@ export function visibleBindings(deps: Pick<AppDeps, 'env' | 'cfg'>, grant: Grant
       const opOf = (op: OpClass): boolean => {
         if (policy === null || b.ops[op] !== true || !connectorSupports(b.connector, op)) return false;
         if (op !== 'read' && policy.readOnly) return false;
-        return familyOn(deps.cfg, b.connector, op);
+        return familyOn(families, a.id, b, op);
       };
       out.push(freeze({
         account: a.id,
@@ -333,31 +435,36 @@ export interface StatusReads {
   links(): Promise<readonly LinkInfo[]>;
   /** The auth health of 1 to 32 distinct accounts (healthFor). */
   health(accounts: readonly string[]): Promise<readonly AccountHealth[]>;
+  /** S5a: the names of the sealed values (secretList: names only). Asked only when an account's password is stored on the
+   *  panel. Absent: whether a password is there is not judged. */
+  secretNames?(): Promise<ReadonlySet<string>>;
 }
 
 function statusReads(deps: Pick<AppDeps, 'state'>): StatusReads {
   let circuit: Promise<boolean> | null = null;
   let links: Promise<readonly LinkInfo[]> | null = null;
+  let names: Promise<ReadonlySet<string>> | null = null;
   return {
     circuitOpen: () => (circuit ??= stateCall(deps.state, 'getControl').then((c) => c.circuit.open === true)),
     // The per-account `links` rows (D4c-mail-4). The legacy `linked_accounts` rows (linkedList) are never read (owner decision
     // 24; test/unit/gateway/oauth/legacy.test.ts).
     links: () => (links ??= stateCall(deps.state, 'linkList')),
     health: (accounts) => stateCall(deps.state, 'healthFor', [...accounts]),
+    secretNames: () => (names ??= stateCall(deps.state, 'secretList').then((l) => new Set(l.map((x) => x.name)))),
   };
 }
 
 /** The most accounts one healthFor call takes. */
 const HEALTH_BATCH = 32;
 
-/** The status reads of ONE call: `reads` with the health of `restAccounts` read once, lazily, on the first need. */
+/** The status reads of ONE call: `reads` with the health of `accounts` read once, lazily, on the first need. */
 interface CallReads {
   readonly reads: StatusReads;
   healthOf(account: string): Promise<AccountHealth | null>;
 }
 
-function callReads(reads: StatusReads, restAccounts: readonly string[]): CallReads {
-  const list = [...new Set(restAccounts)];
+function callReads(reads: StatusReads, accounts: readonly string[]): CallReads {
+  const list = [...new Set(accounts)];
   let all: Promise<ReadonlyMap<string, AccountHealth>> | null = null;
   return {
     reads,
@@ -374,9 +481,9 @@ function callReads(reads: StatusReads, restAccounts: readonly string[]): CallRea
   };
 }
 
-/** The Google and Microsoft accounts among `vbs` (the ones whose status may read health). */
-function restAccountsIn(vbs: readonly VisibleBinding[]): string[] {
-  return vbs.filter((vb) => restKindOfConnector(vb.binding.connector) !== null).map((vb) => vb.account);
+/** The accounts among `vbs` whose status may read health: Google, Microsoft and (S5a) other providers. */
+function healthAccountsIn(vbs: readonly VisibleBinding[]): string[] {
+  return vbs.filter((vb) => restKindOfConnector(vb.binding.connector) !== null || isProviderBinding(vb)).map((vb) => vb.account);
 }
 
 /** A REST binding's status and what account_info adds about its sign-in. */
@@ -434,6 +541,30 @@ async function restFacts(model: GatewayConfig, vb: VisibleBinding, kind: RestKin
   return facts('ok', overScoped);
 }
 
+/**
+ * S5a: the status of a binding of an account at another provider (first match wins): config_problem (no strong
+ * LINKED_TOKEN_KEY: nothing sealed can be opened); password_missing (its sealed password is not there); circuit_open (its own
+ * breaker, after refused passwords); password_rejected (the last sign-in was refused, after the last one that worked); else ok.
+ */
+async function providerStatus(model: GatewayConfig, vb: VisibleBinding, r: CallReads): Promise<BindingStatus> {
+  if (!model.linkedTokenKeyStrong) return 'config_problem';
+  const names = await r.reads.secretNames?.();
+  if (names !== undefined && !names.has(vb.binding.secret ?? '')) return 'password_missing';
+  const health = await r.healthOf(vb.account);
+  if (health !== null && health.circuit.open === true) return 'circuit_open';
+  return authFailedLast(health) ? 'password_rejected' : 'ok';
+}
+
+/** S5a: whether iCloud's password is stored on the panel but is not there or cannot be opened (then iCloud is refused; the
+ *  Worker secret is not used instead). */
+async function panelPasswordMissing(cfg: Config, reads: StatusReads): Promise<boolean> {
+  const login = modelConfigOf(cfg).icloudLogin ?? null;
+  if (login === null) return false;
+  if (!cfg.linkedTokenKeyStrong) return true;
+  const names = await reads.secretNames?.();
+  return names !== undefined && ![...names].some((n) => n.startsWith(`${PASSWORD_REF_PREFIX}${LEGACY_ICLOUD}:`));
+}
+
 async function factsWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vb: VisibleBinding, r: CallReads): Promise<RestFacts> {
   const plain = (status: BindingStatus): RestFacts => ({ status, link: null, provider: null, overScoped: false });
   let model: GatewayConfig;
@@ -446,7 +577,11 @@ async function factsWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vb: VisibleBinding,
   const connector = vb.binding.connector;
   const kind = restKindOfConnector(connector);
   if (kind !== null) return restFacts(model, vb, kind, r);
-  if (vb.account === LEGACY_ICLOUD && connector.startsWith('icloud-')) return plain((await r.reads.circuitOpen()) ? 'circuit_open' : 'ok');
+  if (isProviderBinding(vb)) return plain(await providerStatus(model, vb, r));
+  if (vb.account === LEGACY_ICLOUD && connector.startsWith('icloud-')) {
+    if (await panelPasswordMissing(deps.cfg, r.reads)) return plain('password_missing');
+    return plain((await r.reads.circuitOpen()) ? 'circuit_open' : 'ok');
+  }
   return plain('ok');
 }
 
@@ -461,7 +596,7 @@ async function statusWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vb: VisibleBinding
  * Object through stateCall (getControl / linkList / healthFor, each only when needed); a state failure propagates.
  */
 export async function bindingStatus(deps: Pick<AppDeps, 'env' | 'cfg' | 'state'>, vb: VisibleBinding): Promise<BindingStatus> {
-  return statusWith(deps, vb, callReads(statusReads(deps), restAccountsIn([vb])));
+  return statusWith(deps, vb, callReads(statusReads(deps), healthAccountsIn([vb])));
 }
 
 /** bindingStatus of each binding, the Durable Object read at most once per kind for all of them (account_info: one
@@ -474,14 +609,14 @@ export async function bindingStatuses(deps: Pick<AppDeps, 'env' | 'cfg' | 'state
  *  share its answer): no state object is needed, so a status that needs a new read fails to compile here instead of quietly
  *  reading as "could not be worked out". An entry is null when its read failed. */
 export async function bindingStatusesWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vbs: readonly VisibleBinding[], reads: StatusReads): Promise<(BindingStatus | null)[]> {
-  const r = callReads(reads, restAccountsIn(vbs));
+  const r = callReads(reads, healthAccountsIn(vbs));
   return Promise.all(vbs.map((vb) => statusWith(deps, vb, r).catch((): null => null)));
 }
 
 /** What account_info shows of one binding: its status, a plain hint when it is not ok, and the sign-in (Google, Microsoft). */
 export interface BindingDetail {
   readonly status: BindingStatus;
-  /** A plain sentence for the owner when the status is not ok (null when ok, and for iCloud's statuses). */
+  /** A plain sentence for the owner when the status is not ok (null when ok, and for iCloud's breaker). */
   readonly hint: string | null;
   /** Google and Microsoft accounts: the display address recorded at sign-in (null when not signed in); null otherwise. */
   readonly signedInAs: string | null;
@@ -503,16 +638,33 @@ export function restStatusHint(status: BindingStatus): string | null {
   }
 }
 
+/** S5a: the plain hint of a provider account's status (no server, user name or address in it). */
+export function providerStatusHint(status: BindingStatus): string | null {
+  switch (status) {
+    case 'config_problem': return 'This account cannot be used until the owner fixes its setup on the owner page (Accounts).';
+    case 'password_missing': return 'The password of this account is missing or can no longer be read. The owner must type it again on the owner page (Accounts).';
+    case 'password_rejected': return 'The server refused the password of this account. The owner must check it on the owner page (Accounts).';
+    case 'circuit_open': return 'Sign-in to this account is paused after several refused passwords. The owner must type the password again or check the connection on the owner page (Accounts).';
+    default: return null;
+  }
+}
+
+/** The hint beside a binding's status: by the kind of its account; iCloud's own statuses have none but a missing password. */
+function statusHint(vb: VisibleBinding, status: BindingStatus): string | null {
+  if (restKindOfConnector(vb.binding.connector) !== null) return restStatusHint(status);
+  return isProviderBinding(vb) || status === 'password_missing' ? providerStatusHint(status) : null;
+}
+
 /** bindingStatusesWith with what account_info adds: each entry is the detail, or null when its read failed. */
 export async function bindingDetailsWith(deps: Pick<AppDeps, 'env' | 'cfg'>, vbs: readonly VisibleBinding[], reads: StatusReads): Promise<(BindingDetail | null)[]> {
-  const r = callReads(reads, restAccountsIn(vbs));
+  const r = callReads(reads, healthAccountsIn(vbs));
   return Promise.all(vbs.map(async (vb): Promise<BindingDetail | null> => {
     try {
       const f = await factsWith(deps, vb, r);
       const rest = restKindOfConnector(vb.binding.connector) !== null;
       return freeze({
         status: f.status,
-        hint: rest ? restStatusHint(f.status) : null,
+        hint: statusHint(vb, f.status),
         signedInAs: rest && f.link !== null ? f.link.address : null,
         provider: rest ? f.provider : null,
         overScoped: f.overScoped,
@@ -544,7 +696,7 @@ function accessOf(vb: VisibleBinding): BindingAccess {
 export async function accountsListView(deps: Pick<AppDeps, 'env' | 'cfg' | 'state'>, grant: GrantView, category: CategoryName | undefined,
   capsOf: (connector: string) => readonly string[]): Promise<AccountsListView> {
   const listed = visibleBindings(deps, grant, category);
-  const reads = callReads(statusReads(deps), restAccountsIn(listed));
+  const reads = callReads(statusReads(deps), healthAccountsIn(listed));
   const order: AccountId[] = [];
   const byAccount = new Map<AccountId, { label: string; status: BindingStatus; categories: Partial<Record<CategoryName, AccountsListCategory>> }>();
   const tags = new Set<Tag>();
@@ -563,8 +715,8 @@ export async function accountsListView(deps: Pick<AppDeps, 'env' | 'cfg' | 'stat
       access: accessOf(vb),
       capabilities: freeze([...capsOf(vb.binding.connector)]),
       ...(status !== 'ok' ? { status } : {}),
-      // Google and Microsoft accounts: a plain hint beside a status that is not ok (iCloud's categories are unchanged).
-      ...(status !== 'ok' && restKindOfConnector(vb.binding.connector) !== null && restStatusHint(status) !== null ? { hint: restStatusHint(status)! } : {}),
+      // Google, Microsoft and other providers' accounts: a plain hint beside a status that is not ok (statusHint).
+      ...(status !== 'ok' && statusHint(vb, status) !== null ? { hint: statusHint(vb, status)! } : {}),
     });
     for (const t of vb.tags) tags.add(t);
   }

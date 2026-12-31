@@ -67,6 +67,15 @@ import {
   KEY_FORM_REASON, WEB_TOOLS_PATH, WEB_TOOL_PATH, addressOf, blankForm, fieldOfProblem, formOfTool, newWebToolId, parseWebToolsEdit, webProblemWords,
 } from './web-tools-form';
 import { runWebTest, testBoxView } from './web-tools-test';
+import {
+  PROVIDER_ACCOUNT_PATH, PROVIDER_CHECK_PATH, SHARED_ACCOUNT_EDITS, appleShapeWarning, blankProviderForm, formOfAccount,
+  isProviderEditName, parseProviderForm, providerAccountPath, providerChoice, PASSWORD_FORM_REASON,
+} from './provider-form';
+import { providerAccountPage } from './pages/provider-account';
+import { CHECK_BUDGET_MS, checkProblemWords, runProviderCheck, type ServiceCheck } from '../gateway/provider-check';
+import { PROVIDERS_MIN_READER, storedProviderIds, type ProviderAccount, type ProviderView } from '../settings/provider-doc';
+import { droppedProviderAccounts } from '../settings/validate';
+import { ICLOUD_SERVERS } from '../core/provider-endpoints';
 import { linkCallback, linkFinish, linkStart } from './link-account';
 import { parseStepUpField, stepUpOptions, stepUpProof, type StepUpProof } from './stepup';
 import { sha256Hex } from '../core/crypto';
@@ -84,6 +93,10 @@ import {
   WEB_TOOLS_FAIL_CLOSED_TEXT, changeToolWarning, freeTextWarning, webToolEditPage, webToolsPage,
 } from './pages';
 import type { WebKeyState, WebPlanPreview, WebTestView, WebToolEditView, WebToolFormView, WebToolRowView, WebToolsPageView } from './pages/types';
+import type {
+  ICloudPasswordView, ProviderAccountSummaryView, ProviderAccountView, ProviderCheckView, ProviderFormView, ProviderManageView,
+  ProviderPageView, ProviderPlanPreview, ProviderServerView, ProviderServiceCheckView, ProviderSwitchesView,
+} from './pages/types';
 import type {
   AccountCardView, AccountHealthView, AccountOp, AccountServiceView, AccountStatusView, AccountUsageView, AccountsManageView,
   ActivityFilter, ActivityPagedView, ChangeLineView, ChangeRowView, ICloudSwitchesView, OwnerFrame, OwnerGrantView, OwnerSection,
@@ -195,6 +208,9 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case WEB_TOOLS_PATH: return m === 'GET' ? webTools(req, url, deps, scope) : methodNotAllowed('GET');
     case WEB_TOOL_PATH: return m === 'GET' ? webToolEdit(req, url, deps, scope) : methodNotAllowed('GET');
     case WEB_TEST_PATH: return m === 'POST' ? webToolTest(req, deps, scope) : methodNotAllowed('POST');
+    // S5a: an account at another provider, and its connection check.
+    case PROVIDER_ACCOUNT_PATH: return m === 'GET' ? providerAccount(req, url, deps, scope) : methodNotAllowed('GET');
+    case PROVIDER_CHECK_PATH: return m === 'POST' ? providerCheck(req, deps, scope) : methodNotAllowed('POST');
     case MAIL_FILTER_PATH: return m === 'GET' ? mailFilter(req, url, deps, scope) : methodNotAllowed('GET');
     case MAIL_FILTER_TEST_PATH: return m === 'POST' ? mailFilterTest(req, deps, scope) : methodNotAllowed('POST');
     case PLAN_PATH: return m === 'POST' ? settingsPlan(req, env, deps, scope) : methodNotAllowed('POST');
@@ -408,6 +424,11 @@ const CONNECTOR_NAMES: Readonly<Record<string, string>> = Object.freeze({
   'google-calendar': 'Google Calendar', 'graph-calendar': 'Microsoft 365 Calendar',
 });
 const OPS: readonly AccountOp[] = ['read', 'write', 'send'];
+/** S5a: the connectors an account other than `icloud` signs in through with a password. */
+const PASSWORD_ACCOUNT_CONNECTORS: ReadonlySet<string> = new Set(['imap', 'caldav', 'carddav', 'icloud-mail', 'icloud-calendar', 'icloud-contacts']);
+export const PASSWORD_MISSING_REASON = 'No password is stored for this account, or it cannot be opened. Type it again on the account’s page.';
+export const PASSWORD_REJECTED_REASON = 'The server refused the password. Type a new one on the account’s page, or check the connection there to try again.';
+export const PROVIDER_PAUSED_REASON = 'Paused after repeated refused sign-ins. Check the password on the account’s page, then press “Check the connection” there, which tries again.';
 /** Which cap scope reports a daily limit when two caps are equally tight: the account's own, then a tag's, then the global one. */
 const scopeRank = (scope: CapScope): number => (scope === 'global' ? 2 : scope.startsWith('tag:') ? 1 : 0);
 
@@ -428,6 +449,8 @@ async function gatherAccounts(deps: AppDeps, scope: RequestScope, control: () =>
     circuitOpen: async () => (await control()).circuit.open === true,
     links: linkRows,
     health: (ids) => state.healthFor([...ids]),
+    // S5a: whether each password account's sealed password is stored (names only, one read per page).
+    secretNames: once(async () => new Set((await stateCall(state, 'secretList')).map((x) => x.name))),
   };
   let model: GatewayConfig | null = null;
   try {
@@ -511,7 +534,8 @@ async function gatherAccounts(deps: AppDeps, scope: RequestScope, control: () =>
       label: a.label,
       tags: a.tags,
       address: a.address,
-      status: accountStatus(mine.map((x) => x.status), services, h ?? null, healthRows !== null),
+      status: accountStatus(mine.map((x) => x.status), services, h ?? null, healthRows !== null,
+        mine.some(({ vb }) => PASSWORD_ACCOUNT_CONNECTORS.has(vb.binding.connector) && vb.account !== ICLOUD_ACCOUNT)),
       services,
       // Account-wide switches: read-only when no service of the account can change anything; draft-only when any mail
       // service saves instead of sending.
@@ -536,7 +560,7 @@ export const APP_CREDENTIALS_REJECTED_REASON = 'The provider refused this app’
  * switched on, or the configuration cannot be used; `attention`: the owner has something to do; null: could not be worked out.
  */
 export function accountStatus(statuses: readonly (BindingStatus | null)[], services: readonly AccountServiceView[], health: AccountHealth | null,
-  healthKnown: boolean): AccountStatusView | null {
+  healthKnown: boolean, passwordAccount = false): AccountStatusView | null {
   if (services.length === 0) return { state: 'off', reason: 'No service is set up for this account. Add one on the account’s page.' };
   if (services.every((s) => s.ops.length === 0)) return { state: 'off', reason: 'Every ability of this account is switched off. Switch something on on the account’s page.' };
   if (statuses.includes('config_problem')) return { state: 'off', reason: 'Something in its configuration is wrong, so Claude cannot use it. “Configuration problems” at the top of the Accounts page says what to fix.' };
@@ -544,6 +568,9 @@ export function accountStatus(statuses: readonly (BindingStatus | null)[], servi
   if (statuses.includes('not_linked')) return { state: 'attention', reason: NOT_SIGNED_IN_TEXT };
   if (statuses.includes('relink_required')) return { state: 'attention', reason: SIGN_IN_AGAIN_TEXT };
   if (statuses.includes('insufficient_scope')) return { state: 'attention', reason: MISSING_SCOPE_TEXT };
+  if (statuses.includes('password_missing')) return { state: 'attention', reason: PASSWORD_MISSING_REASON };
+  if (statuses.includes('password_rejected')) return { state: 'attention', reason: PASSWORD_REJECTED_REASON };
+  if (passwordAccount && (statuses.includes('circuit_open') || health?.circuit.open === true)) return { state: 'attention', reason: PROVIDER_PAUSED_REASON };
   if (statuses.includes('circuit_open') || health?.circuit.open === true) {
     return { state: 'attention', reason: 'Paused after repeated sign-in failures to iCloud. Fix the app-specific password, then press Reset under “iCloud circuit breaker” on the Overview page.' };
   }
@@ -1034,7 +1061,7 @@ function overlaid(deps: AppDeps, snap: SettingsSnapshot | null): AppDeps {
 
 const SECTION_TEXT: Readonly<Record<string, string>> = Object.freeze({
   apps: 'Provider apps', accounts: 'Accounts', icloud: 'iCloud switches', policy: 'Policy (allowlist, limits, shared calendars)',
-  tools: 'Tools', mailFilter: 'Mail filter', web: 'Web tools',
+  tools: 'Tools', mailFilter: 'Mail filter', web: 'Web tools', providers: 'Accounts at other providers',
 });
 const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   settings_section_unreadable: 'This part of the stored settings cannot be read by this version of Pyramid, so its safest form applies (nothing is allowed that it does not know).',
@@ -1078,7 +1105,61 @@ const PROBLEM_TEXT: Readonly<Record<string, string>> = Object.freeze({
   web_key_required: 'Type the key: none is stored for this tool and this service. A new or changed service needs the key again.',
   web_key_invalid: KEY_FORM_REASON,
   web_limit_invalid: 'That daily limit is not accepted.',
+  // S5a: accounts at other providers (a refused field also says which and why, from providerProblemWords).
+  provider_invalid: 'The account’s details are not accepted.',
+  provider_unknown: 'That account does not exist (any more), or cannot be changed as it is stored.',
+  provider_duplicate: 'This account is here already.',
+  provider_account_dropped: 'A stored account at another provider cannot be used by this version of Pyramid, so Claude does not see it. You can remove it on the Accounts page.',
+  provider_password_required: 'Type the password: none is stored for these servers and this user name. A changed server, port or user name needs the password again.',
+  provider_password_invalid: PASSWORD_FORM_REASON,
+  sealing_key_missing: 'A secret cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved. Set that secret first with “wrangler secret put LINKED_TOKEN_KEY”, then enter it again.',
 });
+
+/** S5a: the form's name of a provider account's field, for a refusal of the planner. */
+const PROVIDER_FIELD_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  label: 'Name', tag: 'Kind of account', address: 'Email address', aliases: 'Further addresses of your own', user: 'User name',
+  smtpUser: 'User name for sending', 'mail/imapHost': 'Incoming mail server', 'mail/smtpHost': 'Outgoing mail server',
+  'mail/smtpPort': 'Port of the outgoing server', 'mail/folders': 'Folders', 'mail/folders/inbox': 'Folder for the inbox',
+  'mail/folders/sent': 'Folder for sent mail', 'mail/folders/drafts': 'Folder for drafts', 'mail/folders/trash': 'Folder for trash',
+  'mail/folders/junk': 'Folder for junk', 'mail/folders/archive': 'Folder for the archive', 'calendar/root': 'Calendar server',
+  'calendar/hosts': 'Further calendar server names', 'calendar/shared': 'Shared calendars', 'contacts/root': 'Contacts server',
+  'contacts/hosts': 'Further contacts server names', 'contacts/book': 'Address book', outboundAllowlist: 'Send list', dailyCaps: 'Daily limits',
+});
+/** S5a: why a provider account's field is refused, by the reason code of src/settings/provider-doc.ts. */
+const PROVIDER_REASON_WORDS: Readonly<Record<string, string | undefined>> = Object.freeze({
+  shape: 'This is not filled in correctly.',
+  out_of_range: 'This value is not allowed.',
+  too_many: 'There are too many entries.',
+  too_long: 'This is too long.',
+  duplicate: 'The same entry is there twice.',
+  character: 'There is a character or a space here that is not allowed (a user name for calendars or contacts cannot hold a colon).',
+  address_invalid: 'This is not a valid email address.',
+  address_required: 'Mail needs the email address.',
+  no_service: 'Tick at least one of Mail, Calendar and Contacts.',
+  host_invalid: 'This must be a server name such as imap.example.org: no IP address, port or user name, and no name starting “xn--”.',
+  host_forbidden: 'This server may not be used: it is Pyramid itself, or a name for a private or local network.',
+  host_is_icloud: 'This is Apple’s server. Use the choice “iCloud (another Apple Account)” instead.',
+  host_denied: 'This service is reached in its own way: add a Google or Microsoft account under “Add an account” instead.',
+  icloud_servers: 'An iCloud account uses Apple’s servers only.',
+  id_invalid: 'Choose a different name.',
+  id_taken: 'This account’s id is in use now. Start again from Add an account.',
+  same_mailbox: 'Another account here already signs in with this user name at this server. One mailbox can be only one account.',
+  own_icloud: 'This is your own iCloud account, which Pyramid already has.',
+  password_ref: 'The stored password does not belong to this account.',
+});
+
+/** A refused or dropped provider account in plain words: the field's name and why. null: the general sentence of the code. */
+function providerProblemWords(p: SettingsProblem): string | null {
+  if (p.section !== 'providers' || p.reason === undefined) return null;
+  if (p.code !== 'provider_invalid' && p.code !== 'provider_duplicate' && p.code !== 'provider_account_dropped') return null;
+  const why = Object.hasOwn(PROVIDER_REASON_WORDS, p.reason) ? PROVIDER_REASON_WORDS[p.reason] : undefined;
+  if (why === undefined) return null;
+  const field = (p.field ?? '').replace(/\/hosts\/[0-9]+$/, '/hosts');
+  const at = Object.hasOwn(PROVIDER_FIELD_WORDS, field) ? PROVIDER_FIELD_WORDS[field] : undefined;
+  const words = at === undefined ? why : `${at}: ${why}`;
+  if (p.code !== 'provider_account_dropped') return words;
+  return `The stored account ${p.account ?? ''} cannot be used, so Claude does not see it (you can remove it on the Accounts page). ${words}`;
+}
 
 /** An unreadable mail filter, as the pages that list settings problems say it (the Mail filter page has its own banner). */
 export const MAIL_FILTER_UNREADABLE_PROBLEM = 'The mail filter’s settings cannot be read by this version of Pyramid, so Claude cannot read mail. Undo the change that broke them on the Changes page (it needs your passkey), or deploy the version that wrote them.';
@@ -1145,6 +1226,8 @@ export function problemText(p: SettingsProblem, edit?: SettingsEdit): string {
     const at = WEB_FIELD_WORDS[fieldOfProblem(p.field ?? '').split('.')[0] ?? ''];
     return `${at === undefined ? 'The web tool' : at}: ${webProblemWords(p.field ?? '', p.reason)}`;
   }
+  const providerText = providerProblemWords(p);
+  if (providerText !== null) return providerText;
   const filterText = mailFilterProblem(p, edit);
   // The unreadable mail filter: its own sentence, like the tools'.
   if (p.code === 'settings_section_unreadable' && filterText !== null) return filterText;
@@ -1329,6 +1412,7 @@ function manageView(deps: AppDeps, snap: SettingsSnapshot | null, acc: AccountsR
   return {
     panelAccounts, icloud: iCloudView(deps.cfg, snap), hasApps: Object.keys(apps).length > 0, leftovers, panelOff: false, signedIn: shownSignIn,
     ...(stored === null ? { leftoversUnknown: true } : {}),
+    providers: providerManageView(snap, stored === null || acc.cards === null ? null : known, secrets),
   };
 }
 
@@ -1342,8 +1426,10 @@ export function storedAccountIds(snap: SettingsSnapshot | null): Set<string> | n
   if (snap === null || snap.source !== 'store') return null;
   if (snap.doc === null && snap.rev !== 0) return null;
   if (snap.problems.some((p) => p.code === 'settings_doc_invalid' || p.code === 'settings_unavailable'
-    || (p.code === 'settings_section_unreadable' && p.section === 'accounts'))) return null;
+    || (p.code === 'settings_section_unreadable' && (p.section === 'accounts' || p.section === 'providers')))) return null;
   const ids = new Set<string>((snap.view.accounts ?? []).map((a) => a.id));
+  // S5a: the accounts at other providers count too, or the clean-up could purge a live one.
+  for (const a of snap.view.providers?.accounts ?? []) ids.add(a.id);
   const sections: unknown = snap.doc === null ? {} : (snap.doc as { sections?: unknown }).sections;
   if (!isObj(sections)) return null;
   if (Object.prototype.hasOwnProperty.call(sections, 'accounts')) {
@@ -1354,6 +1440,13 @@ export function storedAccountIds(snap: SettingsSnapshot | null): Set<string> | n
       if (!isObj(a) || typeof a.id !== 'string') return null;
       ids.add(a.id);
     }
+  }
+  if (Object.prototype.hasOwnProperty.call(sections, 'providers')) {
+    // Every stored entry, one the read dropped included; items that cannot be read say nothing for sure.
+    const sec = sections.providers;
+    const stored = isObj(sec) ? storedProviderIds(sec.items) : null;
+    if (stored === null) return null;
+    for (const id of stored) ids.add(id);
   }
   return ids;
 }
@@ -1422,7 +1515,11 @@ async function accountEdit(req: Request, url: URL, rawDeps: AppDeps, scope: Requ
     })) : null;
     const base = { ...frame, apps: appRows, capActions: [...QUOTA_ACTIONS] as string[], tokenKeyMissing: !rawDeps.cfg.linkedTokenKeyStrong };
     if (q.mode === 'add') return accountEditPage({ ...base, mode: 'add', account: null }, nonce);
-    if (q.mode === 'icloud') return accountEditPage({ ...base, mode: 'icloud', account: null, icloud: iCloudView(rawDeps.cfg, snap) }, nonce);
+    if (q.mode === 'icloud') {
+      return accountEditPage({ ...base, mode: 'icloud', account: null, icloud: iCloudView(rawDeps.cfg, snap), icloudPassword: iCloudPasswordView(rawDeps.cfg, snap, secrets) }, nonce);
+    }
+    // S5a: an account at another provider has its own page.
+    if (ok && snap !== null && (snap.view.providers?.accounts ?? []).some((x) => x.id === q.id)) return seeOther(rawDeps, providerAccountPath(q.id));
     const a = ok && snap !== null ? (snap.view.accounts ?? []).find((x) => x.id === q.id) : undefined;
     if (a === undefined || snap === null) return accountEditPage({ ...base, mode: 'edit', account: null }, nonce);
     const [links, healthRows] = await Promise.all([
@@ -1469,7 +1566,7 @@ async function policy(req: Request, url: URL, deps: AppDeps, scope: RequestScope
       allowlist: !ok ? null : pol !== null ? [...pol.outboundAllowlist] : dep.allowlist,
       caps: !ok ? null : caps,
       sharedCalendars: !ok ? null : pol !== null ? [...pol.writableSharedCalendars] : dep.calendars,
-      accounts: !ok || snap === null ? null : (snap.view.accounts ?? []).map((a) => {
+      accounts: !ok || snap === null ? null : [...(snap.view.accounts ?? []), ...(snap.view.providers?.accounts ?? [])].map((a) => {
         const c: Record<string, number> = {};
         for (const [k, n] of Object.entries(a.dailyCaps ?? {})) if (typeof n === 'number') c[k] = n;
         return { id: a.id, label: a.label, allowlist: a.outboundAllowlist === undefined ? null : [...a.outboundAllowlist], caps: c };
@@ -1669,6 +1766,8 @@ function mailAccounts(deps: AppDeps, snap: SettingsSnapshot | null): { list: { i
     complete = false;
   }
   for (const a of snap?.view.accounts ?? []) if (!labels.has(a.id)) labels.set(a.id, a.label);
+  // S5a: every account at another provider that has mail, switched-off ones too.
+  for (const a of snap?.view.providers?.accounts ?? []) if (a.mail !== null && !labels.has(a.id)) labels.set(a.id, a.label);
   const filter = readyFilter(snap);
   if (filter !== null) for (const id of Object.keys(filter.accounts)) if (!labels.has(id)) labels.set(id, id);
   return { list: [...labels].map(([id, label]) => ({ id, label })), complete };
@@ -1745,9 +1844,13 @@ async function mailFilterView(deps: AppDeps, scope: RequestScope, snap: Settings
   });
   const known = target === '*' || list.some((a) => a.id === target);
   const ai = filter?.ai ?? DEFAULT_FILTER_AI;
+  const others = (snap?.view.providers?.accounts ?? []).filter((a) => a.mail !== null);
   const cost = costText(ai.model, ai.dailyCalls);
   return {
     ...frame, settings, switchedOff: snap !== null && snap.source === 'off',
+    ...(others.length === 0 ? {} : {
+      providerMail: { accounts: others.map((a) => a.label), unfiltered: others.filter((a) => mailFilterState(snap, a.id) === 'off').map((a) => a.label) },
+    }),
     gmailArchive: filter === null ? [] : gmailArchiveNames(deps, snap, filter),
     accounts: complete || list.length > 0 ? accounts : null,
     target,
@@ -2067,6 +2170,270 @@ async function presetEdit(req: Request, url: URL, rawDeps: AppDeps, scope: Reque
   });
 }
 
+// ----- GET /owner/provider-account, POST /owner/provider-account/check (S5a) -----
+//
+// Durable Object calls, worst case, the page: settingsGet 1, secretList 1. The check additionally signs in to the account's
+// servers (src/gateway/provider-check.ts). No page ever holds a password: only whether one is stored. Every change goes
+// through /owner/settings/plan and /apply.
+
+/** An account's password reference has this name; the account id is its middle part. */
+const PASSWORD_SECRET_RE = /^acct:([a-z][a-z0-9-]{1,30}):[0-9a-f]{12}$/;
+
+/** Where an account's password goes, as the pages say it. */
+function providerServers(a: Pick<ProviderAccount, 'kind' | 'mail' | 'calendar' | 'contacts'>): ProviderServerView[] {
+  const out: ProviderServerView[] = [];
+  if (a.mail !== null) {
+    out.push({ what: 'Incoming mail (IMAP)', host: `${a.mail.imapHost}, port 993` });
+    out.push({ what: 'Outgoing mail (SMTP)', host: `${a.mail.smtpHost}, port ${a.mail.smtpPort}` });
+  }
+  for (const [d, what] of [[a.calendar, 'Calendars (CalDAV)'], [a.contacts, 'Contacts (CardDAV)']] as const) {
+    if (d === null) continue;
+    out.push({ what, host: a.kind === 'icloud' ? `${d.root} and Apple’s numbered iCloud servers behind it` : d.root });
+    for (const h of d.hosts) out.push({ what: `${what}, also`, host: h });
+  }
+  return out;
+}
+
+const ICLOUD_SERVER_LIST: readonly ProviderServerView[] = providerServers({
+  kind: 'icloud', mail: { ...ICLOUD_SERVERS.mail, ops: { read: true, write: true, send: true }, folders: {}, serverSavesSent: false },
+  calendar: { root: ICLOUD_SERVERS.calendar.root, hosts: [], ops: { read: true, write: true }, shared: [] },
+  contacts: { root: ICLOUD_SERVERS.contacts.root, hosts: [], ops: { read: true, write: true }, book: null },
+});
+
+function providerSwitches(a: Readonly<ProviderAccount>): ProviderSwitchesView {
+  return {
+    enabled: a.enabled, readOnly: a.readOnly, draftOnly: a.draftOnly, mail: a.mail === null ? null : { ...a.mail.ops },
+    calendar: a.calendar === null ? null : { ...a.calendar.ops }, contacts: a.contacts === null ? null : { ...a.contacts.ops },
+  };
+}
+
+function providerSummary(a: Readonly<ProviderAccount>, secrets: readonly SealedSecretInfo[] | null): ProviderAccountSummaryView {
+  return {
+    id: a.id, label: a.label, kind: a.kind, switches: providerSwitches(a), password: secretState(a.passwordRef, secrets),
+    servers: providerServers(a),
+  };
+}
+
+function providerAccountView(snap: SettingsSnapshot, a: Readonly<ProviderAccount>, secrets: readonly SealedSecretInfo[] | null): ProviderAccountView {
+  const caps: Record<string, number> = {};
+  for (const [k, n] of Object.entries(a.dailyCaps ?? {})) if (typeof n === 'number') caps[k] = n;
+  const folders: Record<string, string> = {};
+  for (const [k, n] of Object.entries(a.mail?.folders ?? {})) if (typeof n === 'string') folders[k] = n;
+  return {
+    ...providerSummary(a, secrets), allowlist: a.outboundAllowlist === undefined ? null : [...a.outboundAllowlist], caps,
+    shared: [...(a.calendar?.shared ?? [])], folders, book: a.contacts?.book ?? null,
+    mailFilter: a.mail === null ? null : mailFilterState(snap, a.id),
+  };
+}
+
+/** The Accounts page's part about these accounts. `known` null: which ids are live is not sure, so no leftover is offered. */
+function providerManageView(snap: SettingsSnapshot, known: ReadonlySet<string> | null, secrets: readonly SealedSecretInfo[] | null): ProviderManageView {
+  const accounts = (snap.view.providers?.accounts ?? []).map((a) => providerSummary(a, secrets));
+  const dropped = droppedProviderAccounts(snap).map((d) => d.id);
+  const passwordLeftovers = known === null || secrets === null ? null : [...new Set(secrets.flatMap((s) => {
+    const id = PASSWORD_SECRET_RE.exec(s.name)?.[1];
+    return id === undefined || id === ICLOUD_ACCOUNT || known.has(id) ? [] : [id];
+  }))].sort();
+  return {
+    accounts, dropped, passwordLeftovers,
+    problems: [...new Set(snap.problems.filter((p) => p.section === 'providers').map((p) => problemText(p)))],
+  };
+}
+
+/** Which password iCloud uses now; null: the settings could not be read. `cfg` is the deployment's, without the settings. */
+function iCloudPasswordView(cfg: Config, snap: SettingsSnapshot | null, secrets: readonly SealedSecretInfo[] | null): ICloudPasswordView | null {
+  if (snap === null || snap.source !== 'store') return null;
+  const deploymentHasOne = baseConfigOf(cfg).hasApplePassword;
+  const ref = sectionsOf(snap.doc).providers?.icloudRef ?? '';
+  if (snap.view.providers?.icloudPassword === true) return { source: 'panel', stored: secretState(ref, secrets), deploymentHasOne };
+  return { source: deploymentHasOne ? 'deployment' : 'none', stored: null, deploymentHasOne };
+}
+
+// ----- what the confirm page says about a password -----
+
+const isPasswordEdit = (edit: SettingsEdit): boolean => edit.kind === 'provider.put' || edit.kind === 'icloud.password';
+
+export const PROVIDER_ADD_WIDEN_TEXT = 'A new account needs your passkey, because it decides where a password is sent and what Claude may read and do there. Confirm exactly this change.';
+export const PROVIDER_CHANGE_WIDEN_TEXT = 'This change needs your passkey, because it can change where a password is sent, which password is used, or what Claude may do. Confirm exactly this change.';
+export const ICLOUD_PASSWORD_WIDEN_TEXT = 'Changing which password signs in to iCloud needs your passkey. Confirm exactly this change.';
+export const SENDS_TYPED_LEAD = 'The password you type will be sent to these servers, and to no other:';
+export const SENDS_STORED_LEAD = 'The stored password is sent to these servers, and to no other:';
+export const ICLOUD_SET_NOTE = 'This password is stored here, encrypted, and used for iCloud from then on instead of the deployment’s secret.';
+export const ICLOUD_BACK_NOTE = 'iCloud signs in with the deployment’s secret APPLE_APP_PASSWORD again. The password stored here is no longer used.';
+export const ICLOUD_BACK_NONE_WARNING = 'This deployment has no APPLE_APP_PASSWORD secret, so Claude will not be able to reach iCloud after this change.';
+
+function providerWidenText(edit: SettingsEdit): string | null {
+  if (edit.kind === 'icloud.password') return ICLOUD_PASSWORD_WIDEN_TEXT;
+  if (edit.kind === 'provider.put') return edit.create ? PROVIDER_ADD_WIDEN_TEXT : PROVIDER_CHANGE_WIDEN_TEXT;
+  return null;
+}
+
+/** What Claude may do with an account as it would be saved, one sentence each. */
+function providerMay(a: Readonly<ProviderAccount>): string[] {
+  if (!a.enabled) return ['Nothing: the account is switched off.'];
+  const change = !a.readOnly;
+  const out: string[] = [];
+  if (a.mail !== null) {
+    const o = a.mail.ops;
+    if (o.read) out.push('Read mail: list folders, search and read messages and attachments.');
+    if (o.write && change) out.push('Change mail: save drafts, move, flag, mark read, and move mail to Trash (nothing is deleted for good).');
+    if (o.send && change) {
+      out.push(a.draftOnly ? 'Write emails as drafts only; nothing is sent.'
+        : 'Send email to people on your send allowlist; an email to anyone else is saved as a draft.');
+    }
+  }
+  if (a.calendar !== null) {
+    if (a.calendar.ops.read) out.push('Read calendars and events.');
+    if (a.calendar.ops.write && change) {
+      const n = a.calendar.shared.length;
+      out.push(`Create, change and delete events in your own calendars${n === 0 ? '; calendars others share with you stay read-only.' : `, and in ${plural(n, 'shared calendar')} you listed.`}`);
+    }
+  }
+  if (a.contacts !== null) {
+    if (a.contacts.ops.read) out.push('Read contacts.');
+    if (a.contacts.ops.write && change) out.push('Create, change and delete contacts.');
+  }
+  if (a.readOnly) out.push('Read-only: nothing can be changed or sent.');
+  return out.length === 0 ? ['Nothing: every ability is switched off.'] : out;
+}
+
+/** The confirm page's part for a password account or the iCloud password, from the planned settings; null for any other change. */
+function providerPlanPreview(cfg: Config, planned: { providers: ProviderView | null; mailFilter: MailFilterView | null }, e: EditOk): ProviderPlanPreview | null {
+  const edit = e.edit;
+  if (edit.kind === 'icloud.password') {
+    const set = edit.password !== null;
+    const shape = appleShapeWarning(e.secret);
+    return {
+      heading: 'iCloud app-specific password', note: set ? ICLOUD_SET_NOTE : ICLOUD_BACK_NOTE,
+      servers: set ? ICLOUD_SERVER_LIST : null, serversLead: SENDS_TYPED_LEAD, may: [], filter: null,
+      warnings: set ? (shape === null ? [] : [shape]) : baseConfigOf(cfg).hasApplePassword ? [] : [ICLOUD_BACK_NONE_WARNING],
+    };
+  }
+  if (edit.kind !== 'provider.put' && edit.kind !== 'provider.update') return null;
+  const a = planned.providers?.accounts.find((x) => x.id === edit.id);
+  if (a === undefined) {
+    return { heading: 'Account', note: PREVIEW_UNAVAILABLE_TEXT, servers: null, serversLead: '', may: [], filter: null, warnings: [] };
+  }
+  const own = planned.mailFilter?.state === 'ready' && hasOwnPolicy(planned.mailFilter, a.id);
+  const shape = a.kind === 'icloud' ? appleShapeWarning(e.secret) : null;
+  return {
+    heading: `Account ${a.label}`, note: 'This is the account as it will be once the change is saved.',
+    servers: providerServers(a), serversLead: e.secret !== null ? SENDS_TYPED_LEAD : SENDS_STORED_LEAD, may: providerMay(a),
+    filter: a.mail === null ? null : accountFilter(planned.mailFilter, a.id).state, filterOwn: own,
+    warnings: shape === null ? [] : [shape],
+  };
+}
+
+// ----- the page and the check -----
+
+type ProviderQuery = { mode: 'choose' } | { mode: 'new'; choice: string } | { mode: 'edit'; id: string };
+
+/** ?new=1, ?new=1&choice=<key> or ?id=<account id> (and the notice code), each at most once; anything else is null (400). */
+function parseProviderQuery(url: URL): ProviderQuery | null {
+  if (url.search.length > OWNER_QUERY_MAX) return null;
+  for (const k of url.searchParams.keys()) {
+    if (!['new', 'choice', 'id', 'notice'].includes(k) || url.searchParams.getAll(k).length > 1) return null;
+  }
+  const news = url.searchParams.get('new');
+  const choice = url.searchParams.get('choice');
+  const id = url.searchParams.get('id');
+  if (news !== null) {
+    if (news !== '1' || id !== null) return null;
+    if (choice === null) return { mode: 'choose' };
+    return providerChoice(choice) === null ? null : { mode: 'new', choice };
+  }
+  return choice === null && id !== null && isAccountId(id) && id !== ICLOUD_ACCOUNT ? { mode: 'edit', id } : null;
+}
+
+/** The page's view model. `form`: what was typed, instead of what is stored. */
+async function providerPageView(deps: AppDeps, scope: RequestScope, snap: SettingsSnapshot | null, frame: OwnerFrame,
+  mode: 'choose' | 'new' | 'edit', id: string, over: { form?: ProviderFormView; reasons?: readonly string[]; check?: ProviderCheckView } = {}): Promise<ProviderPageView> {
+  const ok = snap !== null && snap.source === 'store';
+  const a = ok && mode === 'edit' ? (snap.view.providers?.accounts ?? []).find((x) => x.id === id) : undefined;
+  const secrets = a === undefined ? null : await quiet(deps, scope, 'secret_list_failed', () => stateCall(deps.state, 'secretList'));
+  const off = snap !== null && snap.source === 'off';
+  return {
+    ...frame, mode,
+    form: over.form ?? (a === undefined ? null : formOfAccount(a)),
+    account: a === undefined || snap === null ? null : providerAccountView(snap, a, secrets),
+    check: over.check ?? null, reasons: over.reasons ?? [], capActions: [...QUOTA_ACTIONS],
+    problems: off ? [] : ok ? [...new Set(snap.problems.filter((p) => p.section === 'providers').map((p) => problemText(p)))] : snapshotProblems(snap),
+    settingsOff: off, tokenKeyMissing: !deps.cfg.linkedTokenKeyStrong,
+  };
+}
+
+async function providerAccount(req: Request, url: URL, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  return ownerPageResponse(req, url, deps, async (frame, nonce) => {
+    const q = parseProviderQuery(url);
+    if (q === null) {
+      deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'account_query' });
+      return htmlResponse(errorPage('That account address is not valid.', nonce, { href: ACCOUNTS_PATH, text: 'Back to the accounts' }), nonce, { status: 400 });
+    }
+    const snap = await readSettings(deps, scope);
+    const over = q.mode === 'new' ? { form: blankProviderForm(providerChoice(q.choice)!) } : {};
+    return providerAccountPage(await providerPageView(deps, scope, snap, frame, q.mode, q.mode === 'edit' ? q.id : '', over), nonce);
+  });
+}
+
+/** A refused account form shown again, with what was typed (never the password) and why. */
+async function providerRefusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot,
+  form: ProviderFormView, reasons: readonly string[]): Promise<Response> {
+  const nonce = newNonce();
+  const view = await providerPageView(deps, scope, snap, await postFrame(deps, session), form.isNew ? 'new' : 'edit', form.id, { form, reasons });
+  return htmlResponse(providerAccountPage(view, nonce), nonce, { status: 422 });
+}
+
+function serviceCheckView(c: ServiceCheck): ProviderServiceCheckView {
+  return {
+    service: c.service, ok: c.ok, ms: c.ms, folders: c.folders ?? null, calendars: c.calendars ?? null, books: c.books ?? null,
+    problem: c.problem === null ? null : checkProblemWords(c.service, c.problem.code, c.problem.reason),
+  };
+}
+
+export const CHECK_REFUSED_MESSAGE = 'That account cannot be checked: it is not saved (any more), or the settings could not be read. No server was contacted.';
+export const CHECK_FAILED_REASON = 'The check could not be run for this account just now. Its services may be switched off for this deployment.';
+
+/**
+ * POST /owner/provider-account/check: signs in to the SAVED account `id` and lists what is there (src/gateway/provider-check.ts),
+ * and shows that on the account's page. The checks of every owner form come first: a refused request contacts no server. The
+ * check sees settings in which this one account is switched on and read-only, so a switched-off account can be checked and
+ * nothing can be written.
+ */
+async function providerCheck(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const g = await formGate(req, deps, scope);
+  if (!g.ok) return g.response;
+  const { session, params } = g;
+  const snap = await readSettings(deps, scope);
+  const id = params.get('id') ?? '';
+  const providers = snap !== null && snap.source === 'store' ? snap.view.providers : null;
+  const a = params.getAll('id').length === 1 ? providers?.accounts.find((x) => x.id === id) : undefined;
+  if (snap === null || providers === null || providers === undefined || a === undefined) {
+    return refusedResponse(deps, session, 'accounts', ACCOUNTS_PATH, [CHECK_REFUSED_MESSAGE], 404);
+  }
+  const asChecked: ProviderAccount = {
+    ...a, enabled: true, readOnly: true,
+    mail: a.mail === null ? null : { ...a.mail, ops: { read: true, write: false, send: false } },
+    calendar: a.calendar === null ? null : { ...a.calendar, ops: { read: true, write: false } },
+    contacts: a.contacts === null ? null : { ...a.contacts, ops: { read: true, write: false } },
+  };
+  const checkSnap: SettingsSnapshot = {
+    ...snap, view: { ...snap.view, providers: { ...providers, accounts: providers.accounts.map((x) => (x.id === a.id ? asChecked : x)) } },
+  };
+  let check: ProviderCheckView;
+  try {
+    const sctx = { correlationId: scope.correlationId, deadlineAt: Date.now() + CHECK_BUDGET_MS, signal: AbortSignal.timeout(CHECK_BUDGET_MS), log: deps.log };
+    const services = await runProviderCheck(overlaid(deps, checkSnap), sctx, a.id);
+    check = { services: services.map(serviceCheckView), reasons: [] };
+    deps.log.info('owner_action', { cid: scope.correlationId, decision: 'provider-check', count: services.filter((s) => !s.ok).length });
+  } catch (err) {
+    deps.log.warn('owner_action', { cid: scope.correlationId, reason: 'provider_check_failed', errName: errName(err) });
+    check = { services: [], reasons: [CHECK_FAILED_REASON] };
+  }
+  const nonce = newNonce();
+  const view = await providerPageView(deps, scope, snap, await postFrame(deps, session), 'edit', a.id, { check });
+  return htmlResponse(providerAccountPage(view, nonce), nonce, { status: check.reasons.length > 0 ? 422 : 200 });
+}
+
 // ----- GET /owner/web-tools, GET /owner/web-tool, POST /owner/web-tools/test (S4) -----
 //
 // Durable Object calls, worst case: settingsGet 1, secretList 1, and for the counters consumeQuotas (amount 0, two batches at
@@ -2282,6 +2649,9 @@ export interface DocSections {
   mailFilterStored?: string;
   /** S4: the web tools as stored (a null-prototype map) and the daily limit of all together. Absent: no web section. */
   web?: { tools: Record<string, Record<string, unknown>>; dailyCalls: unknown };
+  /** S5a: the accounts at other providers as stored (a null-prototype map) and the reference of the iCloud password set on
+   *  the panel ('' = none). Absent: no providers section. */
+  providers?: { accounts: Record<string, Record<string, unknown>>; icloudRef: string };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -2312,6 +2682,18 @@ export function sectionsOf(doc: unknown): DocSections {
   if (isObj(ic)) out.icloud = ic;
   const pol = items('policy');
   if (isObj(pol)) out.policy = pol;
+  const pv = items('providers');
+  if (isObj(pv)) {
+    const accounts = Object.create(null) as Record<string, Record<string, unknown>>;
+    const stored: unknown = pv.accounts;
+    if (isObj(stored)) {
+      for (const k of Object.keys(stored)) {
+        if (isObj(stored[k])) Object.defineProperty(accounts, k, { value: stored[k], enumerable: true, writable: true, configurable: true });
+      }
+    }
+    const ic2: unknown = pv.icloudPassword;
+    out.providers = { accounts, icloudRef: isObj(ic2) && typeof ic2.ref === 'string' ? ic2.ref : '' };
+  }
   const tl = items('tools');
   if (isObj(tl)) {
     const maps = (m: unknown): Record<string, Record<string, unknown>> => {
@@ -2505,7 +2887,66 @@ function flatten(s: DocSections, newSecrets: ReadonlySet<string>, fallback: Diff
   }
   // S4: the web tools.
   flattenWeb(s, newSecrets, put, putText);
+  // S5a: the accounts at other providers and iCloud's password.
+  flattenProviders(s, newSecrets, put, caps);
   return out;
+}
+
+/** S5a: the lines of the accounts at other providers. A password appears only as "stored" or "the password you entered". */
+function flattenProviders(s: DocSections, newSecrets: ReadonlySet<string>, put: (key: string, what: string, v: unknown) => void,
+  caps: (prefix: string, name: string, c: unknown) => void): void {
+  // Always a line, so that setting a password and going back to the deployment's both read as a change of it.
+  const ref = s.providers?.icloudRef ?? '';
+  put('icloud.password', 'iCloud: app-specific password',
+    ref === '' ? 'the deployment’s secret' : newSecrets.has(ref) ? 'the new one you entered' : 'the one stored on this panel');
+  for (const [id, a] of Object.entries(s.providers?.accounts ?? {})) {
+    const name = `Account “${shown(a.label) || id}”`;
+    const key = `prov.${id}`;
+    const list = (k: string, what: string, v: unknown): void => {
+      if (Array.isArray(v)) for (const x of v) put(`${key}.${k}.${shown(x)}`, `${name}: ${what}`, x);
+    };
+    put(`${key}.label`, `${name}: name`, a.label);
+    put(`${key}.kind`, `${name}: kind of account`, a.kind === 'icloud' ? 'another Apple Account' : 'another provider');
+    put(`${key}.tag`, `${name}: personal or work`, a.tag);
+    put(`${key}.address`, `${name}: email address`, a.address);
+    list('alias', 'further address of your own', a.aliases);
+    put(`${key}.user`, `${name}: user name`, a.user);
+    put(`${key}.smtpUser`, `${name}: user name for sending`, a.smtpUser);
+    put(`${key}.enabled`, `${name}: switched on`, a.enabled);
+    put(`${key}.readOnly`, `${name}: read-only`, a.readOnly);
+    put(`${key}.draftOnly`, `${name}: draft-only`, a.draftOnly);
+    const mail = a.mail;
+    if (isObj(mail)) {
+      put(`${key}.imap`, `${name}: incoming mail server`, mail.imapHost);
+      put(`${key}.smtp`, `${name}: outgoing mail server`, mail.smtpHost);
+      put(`${key}.smtpPort`, `${name}: port of the outgoing server`, mail.smtpPort);
+      put(`${key}.sentCopy`, `${name}: the server saves sent mail itself`, mail.serverSavesSent);
+      const ops = isObj(mail.ops) ? mail.ops : {};
+      put(`${key}.mail.read`, `${name}: read mail`, ops.read);
+      put(`${key}.mail.write`, `${name}: change mail`, ops.write);
+      put(`${key}.mail.send`, `${name}: send mail`, ops.send);
+      if (isObj(mail.folders)) for (const [role, folder] of Object.entries(mail.folders)) put(`${key}.folder.${role}`, `${name}: folder for ${role}`, folder);
+    }
+    for (const [service, what] of [['calendar', 'calendar'], ['contacts', 'contacts']] as const) {
+      const d = a[service];
+      if (!isObj(d)) continue;
+      put(`${key}.${service}.root`, `${name}: ${what} server`, d.root);
+      list(`${service}.host`, `further ${what} server`, d.hosts);
+      const ops = isObj(d.ops) ? d.ops : {};
+      put(`${key}.${service}.read`, `${name}: read ${service === 'calendar' ? 'calendars' : 'contacts'}`, ops.read);
+      put(`${key}.${service}.write`, `${name}: change ${service === 'calendar' ? 'calendars' : 'contacts'}`, ops.write);
+      list(`${service}.shared`, 'shared calendar Claude may change', d.shared);
+      put(`${key}.${service}.book`, `${name}: address book`, d.book);
+    }
+    if (Array.isArray(a.outboundAllowlist)) {
+      put(`${key}.list`, `${name}: send list`, 'its own list');
+      list('allow', 'may send to', a.outboundAllowlist);
+    } else if (isObj(mail)) {
+      put(`${key}.list`, `${name}: send list`, 'the global list only');
+    }
+    caps(key, `${name}: `, a.dailyCaps);
+    if (typeof a.passwordRef === 'string') put(`${key}.password`, `${name}: password`, newSecrets.has(a.passwordRef) ? 'the password you entered (new)' : 'stored');
+  }
 }
 
 /**
@@ -2656,6 +3097,9 @@ const SHOWN_PATH_RE = new RegExp('^(?:apps/[^/]+/(?:provider|label|clientId|auth
   // S3: a built-in's name, description, hidden flag and old names; a preset as a whole or by member.
   + '|tools/builtin/[^/]+(?:/(?:name|description|hidden|formerNames))?'
   + '|tools/presets/[^/]+(?:/(?:base|description|fixed|blocked|formerNames)(?:/.*)?)?'
+  // S5a: the accounts at other providers and iCloud's password (flattenProviders). An unreadable section is not shown.
+  + '|providers/icloudPassword(?:/.*)?'
+  + '|providers/accounts/[^/]+/(?:label|kind|tag|address|aliases|user|smtpUser|enabled|readOnly|draftOnly|outboundAllowlist|passwordRef|password|mail|calendar|contacts|dailyCaps)(?:/.*)?'
   // S4: the web tools (flattenWeb); `key` is the path a new key is planned under. An unreadable section (`web/items`) is not shown.
   + '|web/dailyCalls'
   + '|web/tools/[^/]+/(?:name|description|enabled|effect|method|host|path|query|headers|body|args|auth|keyRef|key|dailyLimit|perMinute|maxChars)(?:/.*)?'
@@ -2676,10 +3120,12 @@ function unlistedChanges(cur: PanelDoc, next: PanelDoc): number {
     for (const p of changedPathsOf(a, b)) {
       const parts = p.split('/');
       const section = parts[0] ?? '';
-      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter' || section === 'web';
+      const known = Object.prototype.hasOwnProperty.call(SECTION_MIN_READER, section) || section === 'tools' || section === 'mailFilter' || section === 'web'
+        || section === 'providers';
       if (parts.length === 2 && parts[1] === 'minReader' && known) {
         const usual = canonicalJson(section === 'tools' ? TOOLS_MIN_READER : section === 'mailFilter' ? MAIL_FILTER_MIN_READER
-          : section === 'web' ? WEB_MIN_READER : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
+          : section === 'web' ? WEB_MIN_READER : section === 'providers' ? PROVIDERS_MIN_READER
+            : SECTION_MIN_READER[section as keyof typeof SECTION_MIN_READER]);
         const one = a.has(p) !== b.has(p);
         if (one && (a.get(p) ?? b.get(p)) === usual) continue;
         n++;
@@ -2742,15 +3188,21 @@ interface EditOk {
   back: string;
   /** Where the owner lands after the change is saved. */
   home: string;
-  /** account-remove: what the clean-up step needs. */
-  removal?: { account: string; app: string | null; provider: ProviderKind | null };
+  /** account-remove, provider-remove: what the clean-up step needs. */
+  removal?: { account: string; app: string | null; provider: ProviderKind | null; password?: boolean };
+  /** S5a, provider-put of an account's details: what was typed, so that a refusal of the planner can show the form again. */
+  providerForm?: ProviderFormView;
   /** S4, web-put: what was typed, so that a refusal of the planner can show the editor again. */
   webForm?: WebToolFormView;
 }
 /** S4: a refused web-put form: what was typed, and what is wrong with it, by field and in general. */
 interface WebRefusal { form: WebToolFormView; errors: Record<string, string[]>; reasons: string[] }
 /** `typed`: a refused tool or preset form's fields as the owner typed them (normalized), so the editor can be shown again with them. */
-interface EditBad { ok: false; reasons: string[]; section: OwnerSection; back: string; typed?: Record<string, string>; web?: WebRefusal }
+interface EditBad {
+  ok: false; reasons: string[]; section: OwnerSection; back: string; typed?: Record<string, string>; web?: WebRefusal;
+  /** S5a: a refused provider account form, to be shown again (never with its password). */
+  provider?: ProviderFormView;
+}
 interface EditContext { deps: AppDeps; snap: SettingsSnapshot; scope: RequestScope }
 
 const accountHref = (id: string): string => `${ACCOUNT_PATH}?id=${encodeURIComponent(id)}`;
@@ -2758,6 +3210,11 @@ const accountHref = (id: string): string => `${ACCOUNT_PATH}?id=${encodeURICompo
 /** The ids a new account must not take: panel accounts, configured accounts, and accounts that still hold a stored sign-in. */
 async function takenAccountIds(ctx: EditContext): Promise<Set<string> | null> {
   const taken = new Set<string>([ICLOUD_ACCOUNT, ...(ctx.snap.view.accounts ?? []).map((a) => a.id)]);
+  // S5a: the accounts at other providers, stored ones the read dropped included.
+  for (const a of ctx.snap.view.providers?.accounts ?? []) taken.add(a.id);
+  const sections: unknown = ctx.snap.doc === null ? undefined : (ctx.snap.doc as { sections?: unknown }).sections;
+  const providers: unknown = isObj(sections) && Object.hasOwn(sections, 'providers') ? sections.providers : undefined;
+  for (const id of (isObj(providers) ? storedProviderIds(providers.items) : null) ?? []) taken.add(id);
   try {
     for (const a of getGatewayConfigFor(ctx.deps.env, withSettings(ctx.deps.cfg, ctx.snap)).accounts) taken.add(a.id);
   } catch {
@@ -2843,9 +3300,33 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
     const id = get('account');
     return accounts.find((a) => a.id === id) ?? null;
   };
+  /** An account's own send list and limits, whichever kind of account `id` is (S5a). */
+  const ownRules = (id: string): { id: string; outboundAllowlist?: readonly string[]; href: string; update: (patch: OwnRulesPatch) => SettingsEdit } | null => {
+    const panel = accounts.find((x) => x.id === id);
+    if (panel !== undefined) {
+      return { id, outboundAllowlist: panel.outboundAllowlist, href: accountHref(id), update: (patch) => ({ kind: 'account.update', id, patch }) };
+    }
+    const other = (view.providers?.accounts ?? []).find((x) => x.id === id);
+    return other === undefined ? null
+      : { id, outboundAllowlist: other.outboundAllowlist, href: providerAccountPath(id), update: (patch) => ({ kind: 'provider.update', id, patch }) };
+  };
   const edit = get('edit');
   let r: EditOk | EditBad;
-  switch (edit) {
+  // S5a: the forms of the accounts at other providers (src/auth/provider-form.ts): their own, and the forms every account has
+  // when they name one of them.
+  const passwordAccounts = view.providers?.accounts ?? [];
+  if (isProviderEditName(edit) || (SHARED_ACCOUNT_EDITS.has(edit) && passwordAccounts.some((a) => a.id === get('account')))) {
+    const f = await parseProviderForm(edit, get, { stage, accounts: passwordAccounts, takenIds: () => takenAccountIds(ctx), deriveId: deriveAccountId });
+    if (f === null) r = bad('accounts', ACCOUNTS_PATH, PROBLEM_TEXT.account_unknown as string);
+    else if (!f.ok) r = { ...bad('accounts', f.back, ...f.reasons), ...(f.form !== undefined ? { provider: f.form } : {}) };
+    else {
+      r = {
+        ok: true, edit: f.edit, fields: f.fields, secret: f.secret, section: 'accounts', back: f.back, home: f.home,
+        ...(f.form !== undefined ? { providerForm: f.form } : {}),
+        ...(f.removed !== undefined ? { removal: { account: f.removed, app: null, provider: null, password: true } } : {}),
+      };
+    }
+  } else switch (edit) {
     case 'app-put': {
       const provider = get('provider');
       if (provider !== 'google' && provider !== 'microsoft') { r = bad('apps', APPS_PATH, 'Unknown provider.'); break; }
@@ -2958,9 +3439,9 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
     case 'allow-remove': {
       const scopeId = get('scope');
       const global = scopeId === 'global';
-      const a = global ? null : accounts.find((x) => x.id === scopeId) ?? null;
+      const a = global ? null : ownRules(scopeId);
       const section: OwnerSection = global ? 'policy' : 'accounts';
-      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : accountHref(a.id);
+      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : a.href;
       if (!global && a === null) { r = bad(section, back, PROBLEM_TEXT.account_unknown as string); break; }
       if (a !== null && a.outboundAllowlist === undefined) { r = bad(section, back, 'This account uses the global list. Give it its own list first.'); break; }
       const cur = a !== null ? [...(a.outboundAllowlist ?? [])] : globalAllowlist(ctx);
@@ -2985,33 +3466,33 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
         field = { address: addr };
       }
       if (next.length > MAX_ALLOWLIST_ENTRIES) { r = bad(section, back, `A list can hold at most ${MAX_ALLOWLIST_ENTRIES} addresses.`); break; }
-      const e: SettingsEdit = a === null ? policyEdit(ctx, { outboundAllowlist: next }) : { kind: 'account.update', id: a.id, patch: { outboundAllowlist: next } };
+      const e: SettingsEdit = a === null ? policyEdit(ctx, { outboundAllowlist: next }) : a.update({ outboundAllowlist: next });
       r = { ok: true, edit: e, fields: { edit, scope: scopeId, ...field }, secret: null, section, back, home: back };
       break;
     }
     case 'allow-own': {
-      const a = account();
+      const a = ownRules(get('account'));
       if (a === null) { r = bad('accounts', ACCOUNTS_PATH, PROBLEM_TEXT.account_unknown as string); break; }
-      const back = accountHref(a.id);
+      const back = a.href;
       const on = get('on');
       if (on === '1') {
         if (a.outboundAllowlist !== undefined) { r = bad('accounts', back, 'This account already has its own list.'); break; }
         // A copy of the global list as it applies now (the panel's list within the deployment's ceiling): nothing changes
         // for the account until the owner removes an entry.
         const list = [...withSettings(ctx.deps.cfg, ctx.snap).allowlist].filter((x) => isNormalizedAddress(x)).sort().slice(0, MAX_ALLOWLIST_ENTRIES);
-        r = { ok: true, edit: { kind: 'account.update', id: a.id, patch: { outboundAllowlist: list } }, fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
+        r = { ok: true, edit: a.update({ outboundAllowlist: list }), fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
       } else if (on === '0') {
         if (a.outboundAllowlist === undefined) { r = bad('accounts', back, 'This account already uses only the global list.'); break; }
-        r = { ok: true, edit: { kind: 'account.update', id: a.id, patch: { outboundAllowlist: undefined } }, fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
+        r = { ok: true, edit: a.update({ outboundAllowlist: undefined }), fields: { edit, account: a.id, on }, secret: null, section: 'accounts', back, home: back };
       } else r = bad('accounts', back, PROBLEM_TEXT.edit_invalid as string);
       break;
     }
     case 'caps-set': {
       const scopeId = get('scope');
       const global = scopeId === 'global';
-      const a = global ? null : accounts.find((x) => x.id === scopeId) ?? null;
+      const a = global ? null : ownRules(scopeId);
       const section: OwnerSection = global ? 'policy' : 'accounts';
-      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : accountHref(a.id);
+      const back = global ? POLICY_PATH : a === null ? ACCOUNTS_PATH : a.href;
       if (!global && a === null) { r = bad(section, back, PROBLEM_TEXT.account_unknown as string); break; }
       const caps: Partial<Record<QuotaAction, number>> = {};
       const field: Record<string, string> = {};
@@ -3027,7 +3508,7 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
       }
       if (reasons.length > 0) { r = bad(section, back, ...reasons); break; }
       const e: SettingsEdit = a === null ? policyEdit(ctx, { dailyCaps: caps })
-        : { kind: 'account.update', id: a.id, patch: { dailyCaps: Object.keys(caps).length === 0 ? undefined : caps } };
+        : a.update({ dailyCaps: Object.keys(caps).length === 0 ? undefined : caps });
       r = { ok: true, edit: e, fields: { edit, scope: scopeId, ...field }, secret: null, section, back, home: back };
       break;
     }
@@ -3088,8 +3569,21 @@ async function parseEdit(params: URLSearchParams, ctx: EditContext, stage: 'plan
     }
   }
   if (dup.size > 0) return bad(r.section, r.back, 'A field of the form was sent more than once. Nothing was changed. Reload the page and try again.');
+  // S5a: every secret the panel stores needs the sealing secret; without it, refuse in words on both steps, before planning.
+  if (r.ok && r.secret !== null && !ctx.deps.cfg.linkedTokenKeyStrong) {
+    if (r.edit.kind === 'app.put') return bad(r.section, r.back, CLIENT_SECRET_UNSTORABLE_MESSAGE);
+    return { ...bad(r.section, r.back, PASSWORD_UNSTORABLE_MESSAGE), ...(r.providerForm !== undefined ? { provider: r.providerForm } : {}) };
+  }
   return r;
 }
+
+/** S5a: the fields of an account that its own send list and limits forms change. */
+type OwnRulesPatch = { outboundAllowlist?: string[] | undefined; dailyCaps?: Partial<Record<QuotaAction, number>> | undefined };
+
+export const CLIENT_SECRET_UNSTORABLE_MESSAGE = 'A client secret cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the client secret you typed was not kept. Set that secret first with “wrangler secret put LINKED_TOKEN_KEY”, then enter the client secret again.';
+export const PASSWORD_UNSTORABLE_MESSAGE = 'A password cannot be stored yet: the deployment secret LINKED_TOKEN_KEY is missing or too weak. Nothing was saved and the password you typed was not kept. Set that secret first with “wrangler secret put LINKED_TOKEN_KEY”, then enter the password again.';
+export const PASSWORD_MISMATCH_MESSAGE = 'The password you typed the second time is different from the first one. Nothing was saved. Start again and type the same password both times.';
+export const PASSWORD_WRITTEN_CONFLICT_MESSAGE = 'The password was stored, but the rest of this change was not saved, because someone else’s change (or one from another tab) was saved first. If the account’s servers did not change, the new password is already in use. Check the change again below and apply it again.';
 
 /** S4: the names other tools hold, which the web tool `id` may not take: the built-ins, presets and other web tools. */
 function takenWebNames(ctx: EditContext, id: string): Set<string> {
@@ -3221,7 +3715,9 @@ async function typedEditorResponse(deps: AppDeps, scope: RequestScope, session: 
  * with what was typed and the reasons; for any other form the plain refusal page.
  */
 async function refusedForm(deps: AppDeps, scope: RequestScope, session: OwnerSession, snap: SettingsSnapshot, section: OwnerSection, back: string,
-  reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined, web?: WebRefusal): Promise<Response> {
+  reasons: readonly string[], typed: Readonly<Record<string, string>> | undefined, web?: WebRefusal, provider?: ProviderFormView): Promise<Response> {
+  // S5a: a refused account form is the form again, with what was typed (never the password).
+  if (provider !== undefined) return providerRefusedForm(deps, scope, session, snap, provider, reasons);
   // S4: a refused web tool form is its editor again.
   if (web !== undefined) return webRefusedForm(deps, scope, session, snap, web);
   if (typed !== undefined && TYPED_TOOL_FORMS.has(typed.edit ?? '')) {
@@ -3280,16 +3776,20 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   let widenText: string | null = null;
   // S4: the planned web tools, for the preview and the warnings of a web tool change.
   let plannedWeb: WebView | null = null;
+  // S5a: where a password goes and what Claude may do, for a change of a password account or of iCloud's password.
+  let provider: ProviderPlanPreview | null = null;
   try {
     const plannedView = validateDoc(planned.next).view;
     plannedTools = plannedView.tools;
     plannedKnown = true;
     plannedWeb = plannedView.web;
+    provider = providerPlanPreview(deps.cfg, plannedView, e);
     kept = ceilingKept(deps.cfg, snap.view, plannedView);
     warnings = [...mailFilterWarnings(overlaid(deps, snap), snap, planned, plannedView.mailFilter), ...webPlanWarnings(plannedWeb, e.edit)];
     const model = widen ? modelChange(snap.view.mailFilter, plannedView.mailFilter, planned.changedPaths) : 'none';
     widenText = model === 'only' ? MODEL_WIDEN_TEXT : model === 'also' ? MODEL_AND_MORE_WIDEN_TEXT
-      : widen && e.edit.kind === 'web.put' ? WEB_PUT_WIDEN_TEXT : widen && e.edit.kind === 'web.switch' ? WEB_ON_WIDEN_TEXT : null;
+      : widen && e.edit.kind === 'web.put' ? WEB_PUT_WIDEN_TEXT : widen && e.edit.kind === 'web.switch' ? WEB_ON_WIDEN_TEXT
+        : widen ? providerWidenText(e.edit) : null;
   } catch {
     kept = [];
   }
@@ -3297,9 +3797,11 @@ async function planResponse(deps: AppDeps, scope: RequestScope, session: OwnerSe
   return htmlResponse(planPage({
     ...frame, section: e.section, summary: planned.summary, direction: planned.direction, hash: planned.hash, lines, warnings, widenText,
     fields: { ...e.fields, base: String(planned.base) }, secretAgain: e.secret !== null, stepUp, message, back: e.back, ceilingKept: kept,
-    unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider },
+    unlisted, removal: e.removal === undefined ? null : { provider: e.removal.provider, ...(e.removal.password === true ? { password: true } : {}) },
     preview: toolPlanPreview(overlaid(deps, snap), scope, plannedTools, e.edit, plannedKnown),
     ...(web !== null ? { web } : {}), ...(e.section === 'web-tools' ? { secretLabel: 'Key' } : {}),
+    ...(provider !== null ? { provider } : {}),
+    ...(isPasswordEdit(e.edit) ? { secretLabel: e.edit.kind === 'icloud.password' ? 'App-specific password' : 'Password' } : {}),
   }, nonce), nonce);
 }
 
@@ -3344,9 +3846,9 @@ async function settingsPlan(req: Request, env: Env, deps: AppDeps, scope: Reques
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'plan');
-  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web, e.provider);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused));
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused), e.providerForm);
   deps.log.info('owner_action', { cid: scope.correlationId, decision: 'settings-plan', direction: planned.direction });
   return planResponse(deps, scope, session, snap, e, planned, null);
 }
@@ -3371,15 +3873,16 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
   const snap = await writableSettings(deps, scope, session);
   if (snap instanceof Response) return snap;
   const e = await parseEdit(params, { deps, snap, scope }, 'apply');
-  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web);
+  if (!e.ok) return refusedForm(deps, scope, session, snap, e.section, e.back, e.reasons, e.typed, e.web, e.provider);
   const planned = await planFor(deps, env, scope, snap, e);
-  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused));
+  if ('refused' in planned) return refusedForm(deps, scope, session, snap, e.section, e.back, planned.refused, e.fields, webRefusal(e, planned.refused), e.providerForm);
   if (planned.hash !== posted) {
     // Same base revision and a secret in the edit: the only thing that can differ is the secret pasted the second time.
     // A new plan would be bound to that second secret, so the owner starts again instead.
     if (e.secret !== null && String(planned.base) === postedBase) {
       log.info('owner_action', { cid, decision: 'settings-apply', reason: 'secret_mismatch' });
-      return refusedResponse(deps, session, e.section, e.back, [e.edit.kind === 'web.put' ? KEY_MISMATCH_MESSAGE : SECRET_MISMATCH_MESSAGE], 409);
+      return refusedResponse(deps, session, e.section, e.back,
+        [e.edit.kind === 'web.put' ? KEY_MISMATCH_MESSAGE : isPasswordEdit(e.edit) ? PASSWORD_MISMATCH_MESSAGE : SECRET_MISMATCH_MESSAGE], 409);
     }
     log.info('owner_action', { cid, decision: 'settings-apply', reason: 'replanned' });
     return planResponse(deps, scope, session, snap, e, planned, CONFLICT_MESSAGE);
@@ -3405,10 +3908,11 @@ async function applySettingsRoute(req: Request, env: Env, deps: AppDeps, scope: 
     log.info('owner_action', { cid, decision: 'settings-apply', reason: written ? 'conflict_secret_written' : 'conflict' });
     const fresh = await writableSettings(deps, scope, session);
     // The refusal page says "Nothing was changed", which is not true once the secret is stored: say what happened instead.
-    const stored = e.edit.kind === 'web.put' ? KEY_WRITTEN_CONFLICT_MESSAGE : SECRET_WRITTEN_CONFLICT_MESSAGE;
+    const stored = e.edit.kind === 'web.put' ? KEY_WRITTEN_CONFLICT_MESSAGE
+      : isPasswordEdit(e.edit) ? PASSWORD_WRITTEN_CONFLICT_MESSAGE : SECRET_WRITTEN_CONFLICT_MESSAGE;
     if (fresh instanceof Response) return written ? errorHtml(409, stored) : fresh;
     const again = await planFor(deps, env, scope, fresh, e);
-    if ('refused' in again) return written ? errorHtml(409, stored) : refusedForm(deps, scope, session, fresh, e.section, e.back, again.refused, e.fields, webRefusal(e, again.refused));
+    if ('refused' in again) return written ? errorHtml(409, stored) : refusedForm(deps, scope, session, fresh, e.section, e.back, again.refused, e.fields, webRefusal(e, again.refused), e.providerForm);
     return planResponse(deps, scope, session, fresh, e, again, written ? stored : CONFLICT_MESSAGE);
   }
   log.warn('owner_action', { cid, decision: 'settings-apply', reason: result.refused });
@@ -3488,6 +3992,8 @@ async function removeCleanup(req: Request, deps: AppDeps, scope: RequestScope): 
   const nonce = newNonce();
   return htmlResponse(removeCleanupPage({
     ...(await postFrame(deps, session)), account, provider, app: appParam === '' ? null : appParam,
+    // S5a: without a stored sign-in and an app, it was an account that signs in with a password.
+    ...(row === null && appParam === '' ? { password: true } : {}),
     result: { counts: { ...counts }, revoked },
   }, nonce), nonce);
 }

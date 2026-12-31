@@ -9,7 +9,7 @@ Contents:
 
 1. How the requirements are organised
 2. SEC-1..74: who owns each existing requirement
-3. SEC-75..138: the new requirements, each with its test
+3. SEC-75..168: the new requirements, each with its test
 4. New risks and their mitigations
 5. Residual risks
 6. Naming: what is renamed, and what must never be renamed
@@ -247,7 +247,7 @@ for the mail service guard's `internal_error` line, whose `reason` is the mail t
   connector's legacy-key allowance, or cap the lifetime of a legacy key written through the handle at the session's 600
   seconds.
 - On a generic IMAP server that lists `INBOX` in another spelling, the generic connector's container ids spell it `INBOX`
-  (iCloud is unaffected; no binding uses the generic connector before P8).
+  (iCloud is unaffected; no binding uses the generic connector before P8). *(2026-12-31, S5a: provider accounts use it, so this now applies to such a server.)*
 - `src/mail/session.ts` is no longer reachable from the entry module; it is kept, with its tests, until the tool-surface
   phase.
 - One contract clause ("a next position only when the last UID is above 1") cannot be tested against a well-behaved
@@ -637,7 +637,7 @@ the 35 recorded calls and the tests named at each requirement):
 
 - **A cap at a single scope that is not the account** (for example one global cap shared by several accounts) is still
   enforced per account. Not reachable with the shipped configuration (no caps); to be fixed before declared multi-account
-  configurations are used (P8).
+  configurations are used (P8). *(2026-12-31, S5a: fixed; SEC-163.)*
 - **Mail entries are not parameterised by account**: a second iCloud mail account is not supported. A write to a work account
   is `disabled` (no write operation).
 - **`account_info` does not filter configuration problems by grant** and neither tool reports `relink_required` or
@@ -680,14 +680,16 @@ Around them: `appClientSecret` is named only in `src/core/egress.ts`, `sealPanel
 
 *S4 (C§32; web tools, after F1).* Built: the `web` settings section and its passkey rule, a second egress for the owner's web tools with their sealed keys, the run path with its limits, idempotency and audit row, and the Web tools page with a test box (SEC-139 to SEC-152; SEC-23 amended, SEC-119 extended by SEC-151). **No Durable Object method is added, no schema changes, and with no web tool switched on the tool list is unchanged.** The new scan rules are listed in SEC-150; the `web-` keys are now written by `src/gateway/web-tools/run.ts` alone. *Not closed by S4:* residual risks 48 onward.
 
+*S5a (C§33; accounts at other providers, after S4).* Built: the `providers` settings section and its passkey rule, sealed account passwords, a login object that decides host and password together in the egress, one Config per account, the panel pages and the connection check (SEC-153 to SEC-168; SEC-23, SEC-77 and SEC-117 amended, SEC-119 extended by SEC-167, SEC-129 extended by SEC-159). Shared daily limits are charged once for all accounts, which closes D6b's "a cap at a single scope that is not the account". **No Durable Object method is added and no schema changes.** New scan rules are listed in SEC-165. *Not closed by S5a:* residual risks 57 onward.
+
 ---
 
-## 3. SEC-75..152: new requirements
+## 3. SEC-75..168: new requirements
 
 Each requirement lists the phase whose exit criteria include it. SEC-114 and SEC-115 were added with D4c-mail-4
 (decision 49). SEC-116 to SEC-118 were added with S1a (Run 2, D§20; decisions 66, 71, 75, 76 and 77). **SEC-119 to SEC-123 were added with S2** (panel settings, sealed panel secrets,
 sign-in, the break-glass variable, REST writes; decisions 80 to 99). The numbers SEC-113 and SEC-114 are taken (SEC-113 contact provenance, SEC-114 the unsubscribe field), which is why the S2
-build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139. **SEC-139 to SEC-152 were added with S4**, web tools (decisions 145 to 167).
+build plan's own numbering (SEC-113 to SEC-117) was moved up to these. **SEC-124 to SEC-128 were added with S3** (owner text, presets and hidden or renamed tools, the `tools` section's integrity, panel reads and keys with no caller, the rollback guard for a later mail filter; decisions 100 to 121); the later Run 2 requirements (the mail filter, web tools, owner-configured hosts) take the next free numbers, from SEC-129, when their steps are built. **SEC-129 to SEC-138 were added with F1**, the mail filter (decisions 122 to 144); web tools and owner-configured hosts take numbers from SEC-139. **SEC-139 to SEC-152 were added with S4**, web tools (decisions 145 to 167). **SEC-153 to SEC-168 were added with S5a**, accounts at other providers and the iCloud password on the panel (decisions 168 to 191).
 
 **SEC-75. Connector static rules (P4b).** Every file under `src/connectors/**`:
 
@@ -1015,7 +1017,7 @@ literal, userinfo or port; is refused as an IP literal when its last label is a 
 accepts (all digits, covering decimal and octal, or `0x`-prefixed hexadecimal, including bare `0x`), and whenever the URL
 parser's canonical hostname differs from the configured string; is not `PUBLIC_HOSTNAME` or under it; and is not `localhost`, `*.local`, `*.internal`,
 `*.arpa` or `*.workers.dev`. Ports are fixed: HTTPS 443; IMAP 993 over TLS; SMTP 465 over TLS, or 587 with mandatory
-STARTTLS and a pinned `expectedServerHostname`; a port setting must be in the manifest's allowed list. *Test:*
+STARTTLS and a pinned `expectedServerHostname` *(2026-12-31, S5a: STARTTLS is now called with no option, and the certificate is checked against the host connected to; SEC-154)*; a port setting must be in the manifest's allowed list. *Test:*
 `unit/config/hosts.test.ts` (including the IP-literal forms `127.0.0.0x1`, `0x7f.0x1`, `0x7f000001`, `2130706433` and
 `127.1`, a bare `0x` last label, uppercase names, and names the URL parser canonicalizes differently),
 `unit/core/egress.test.ts`, a manifest evaluation test over `CONNECTORS`.
@@ -2015,6 +2017,57 @@ Anything this code cannot read or compare needs the passkey. *Test:* `unit/setti
 
 **Private and metadata addresses** are not checked by this code: a Worker cannot see what a name resolves to. Cloudflare documents that a deployed Worker's `fetch` refuses private, loopback, link-local and internal targets; local tests cannot prove it (LIVE-TEST section 15 has an optional check).
 
+**Accounts at other providers (S5a).** The owner adds, on the panel, an account at any provider that speaks IMAP and SMTP, CalDAV or CardDAV and takes a password, or a further Apple Account, and may store iCloud's app-specific password there (GATEWAY-DESIGN §20.6, C§33). For the first time the **mail** and **calendar** hosts come from data, and a password goes to them. SEC-153 to SEC-166 are the fourteen rules of the plan (R1 to R14); SEC-167 is the passkey rule and SEC-168 the connection check. They **amend SEC-23** (one egress module, pinned targets): the module is still the only one that opens a socket or calls `fetch`, iCloud's targets stay fixed, and a provider account's targets are the owner's, bounded by the rules below. They also amend SEC-77 (the STARTTLS option) and SEC-117 (who writes the `acct:` rows).
+
+**SEC-153. Every server is the owner's, and is checked when saved and again before a socket or request (S5a; R1).** `checkProviderHost` and, for a calendar or contacts address, `checkProviderRoot` (`src/core/owner-host.ts`) run when an account is saved (`providerProblem`), when the stored settings are read (without the own-hostname part, which the read does not know) and again in `src/core/egress.ts` (`openTcp`, and `davFetch` for the address and every redirect). The rule: a DNS name only (no IP literal in any spelling, port or user name; not the gateway's own hostname or a name under it, `localhost`, `*.local`, `*.internal`, `*.arpa` or `*.workers.dev`), no `xn--` label; Apple's hosts are refused (`host_is_icloud`: use the iCloud choice); Google's and Microsoft's API and sign-in hosts are refused, and **`gmail.com`, `googlemail.com`, `outlook.com` and `office365.com` with every name under them** (`host_denied`). The last four were added in review (must-fix): at a server where one message sits in several folders without saying so (Gmail's labels over IMAP), a folder rule of the mail filter did not hide it. The panel points the owner to the Google or Microsoft sign-in, whose filter sees all labels. The web tools' deny list is not otherwise applied (mail hosts are the point), and Cloudflare is not on this one. An address must be `https://host/path`, written as the URL parser writes it, without port, query, fragment, user name, dot segment or encoded slash. **The model never supplies a host, port, path root or user name.** *Test:* `unit/core/owner-host.test.ts` (`checkProviderHost`, `checkProviderRoot`), `unit/core/egress.test.ts` ("openTcp with a login"), `unit/settings/provider-doc.test.ts`.
+
+**SEC-154. Standard ports, always encrypted (S5a; R2).** IMAP only 993 with TLS from the start; SMTP only 465 with TLS from the start (no STARTTLS is spoken there) or 587 with STARTTLS **mandatory**, nothing but `EHLO` before it; calendars and contacts only `https` on 443. There is no plain-text mode and no way to accept a bad certificate (`tcpTargetOf`, `loginTcpTarget`, `SmtpClient.start`). **STARTTLS is now called as `startTls()`, with no option** (`wrapSocket`): the certificate is then checked against the host the connection was opened to, which is the name wanted. `expectedServerHostname` is listed by Cloudflare's sockets page (2026-12-22) as not supported, and the runtime can throw on it. **This is the one intended change to iCloud's send path on 587; no run has shown it against iCloud's server** (LIVE-TEST 16.1). *Test:* `unit/mail/smtp-client.test.ts` (implicit TLS; a transport that can still be upgraded is refused), `unit/core/egress.test.ts`, `unit/core/provider-endpoints.test.ts` (`tcpTargetOf`).
+
+**SEC-155. A password is opened in one file and attached at one point (S5a; R3).** A stored account password is opened only in `src/core/secrets.ts`. For calendars and contacts `accountBasic` gives the `Authorization` value and only `src/core/egress.ts` attaches it, after everything else about the request was checked. For IMAP and SMTP `accountLogin` gives it to the session's login step alone (`openLogin`, `src/gateway/sessions/imap.ts`), on the connection the egress opened for the same login object. `accountFingerprint` gives the two DAV category entries the breaker fingerprint and no password. A password that is missing or cannot be opened answers `disabled{account_password_missing}` before anything is contacted; **no other password is used instead**. *Test:* `unit/core/secrets.test.ts` (account passwords), `unit/core/egress.test.ts`, `unit/gateway/sessions.test.ts`, the caller pins of `security/source-scan.test.ts`.
+
+**SEC-156. One object decides the host and the password (S5a; R4).** `PasswordOwner` (`src/core/provider-endpoints.ts`) holds the account and everything that decides where its password goes: kind, user names, the IMAP host, the SMTP host and port, both addresses and their extra hosts. The egress and the secrets broker both take it; there is no call that names a host and a password separately. The sealed row is `acct:<id>:<12 hex>` of the SHA-256 of that text, with the whole hash in the additional data `acct1:<id>:<hash>`: a changed server, port or user name makes the old password unopenable and it must be typed again, and a stored password cannot be used for another account or host, even by code handed wrong settings. The login object is built in `src/core/config.ts` and a test holds it equal to the stored form's. *Test:* `unit/core/provider-endpoints.test.ts` (the text is pinned and changes with every part), `unit/core/secrets.test.ts`, `unit/core/config.test.ts`, `unit/core/egress.test.ts`.
+
+**SEC-157. Redirects stay on the account's own hosts (S5a; R5).** `davFetch` follows at most 3 redirects, each checked again with `davHostAllowed` against the hosts of **that service** of the login (the address's host and the extra hosts; for an Apple Account the fixed iCloud names). Any other host is `upstream_unavailable{redirect_rejected}` and nothing is sent there. Writes keep the check of each hop against the declared routes. *Test:* `unit/core/egress-redirect-hook.test.ts` (redirects of a request with a login), `unit/gateway/provider-dav.test.ts`.
+
+**SEC-158. Discovery never leaves the listed hosts (S5a; R6).** Every principal, home and collection address a server gives, and the `/.well-known` redirect, must be on the address's host or an extra host of the service, else `discovery_invalid` or `redirect_rejected`. Nothing found by discovery is written into the settings. A cached home is stored behind the account's password reference, so a home found before a change of server or user name, or under an earlier account of that id, is not used (found in review, must-fix). *Test:* `unit/dav/connector-io.test.ts`, `unit/gateway/provider-dav.test.ts` (discovery and redirects; a cached home is of one server, one user and one account).
+
+**SEC-159. The mail filter covers every provider account from its first request (S5a; R7; extends SEC-129).** All their mail goes through `runMailCall`, `runAttempt` and `mailConnectorFor`, the same single point; there is no second path. `accountDeps` carries `mailFilter` along, and where it is missing the call is refused, never served unfiltered. The generic connector marks mailboxes flagged `\All`, `\Flagged` or `\Important` as search folders, so a folder rule hides what is listed from them. The cached folder list is stored behind the password reference too (found in review, must-fix: its flags decide what a folder rule hides). An account without settings of its own follows the settings for all accounts; the check page says which filter applies and warns when none does. *Not closed:* residual risks 57 to 59. *Test:* `unit/gateway/mail-filter/provider-accounts.test.ts`, `unit/gateway/provider-mail.test.ts` (the cached folder list), `unit/connectors/{imap,mail-describe}.test.ts`, `unit/mail/folders.test.ts`, `security/provider-leak.test.ts`.
+
+**SEC-160. One mailbox is one account (S5a; R8).** A second name for a mailbox would escape the first one's filter and switches, so the planner refuses (`provider_duplicate`) an account whose IMAP host with the user name **or** the address equals another's, ignoring case and both ways round, or whose calendar or contacts host and user name equal another's; for an Apple Account `@icloud.com`, `@me.com` and `@mac.com` are one name, and the deployment's own iCloud account is refused (`own_icloud`). Two stored accounts that collide are both left out on read. A new sign-in account may not take a provider account's id, or the reverse. *Not closed:* a provider's own aliases are not recognised (residual risk 59). *Test:* `unit/settings/provider-doc.test.ts` (one mailbox = one account), `unit/settings/provider-plan.test.ts`.
+
+**SEC-161. The outbound gate is unchanged, with the account's own identity (S5a; R9).** The send allowlist, draft-only, the participants rule of calendar events, protected folders and contacts, and a backup before every overwrite or deletion apply as for iCloud; the owner's own addresses are those of **this** account only, and a backup names it. Every category call of a provider account runs over its own Config (address, own addresses, shared calendars, folder choices, abilities): `runMailCall` and the DAV call entry refuse a Config that belongs to another account, in both directions, before any I/O. *Test:* `unit/gateway/tool-contract-mail.test.ts` (the mail tools of a provider account), `unit/gateway/provider-dav.test.ts` (the account's own identity, never iCloud's), `unit/gateway/call-context.test.ts`, `security/provider-leak.test.ts`.
+
+**SEC-162. A check only signs in and lists (S5a; R10).** The connection check does sign-in, `LIST` and `PROPFIND`, and for SMTP sign-in and `QUIT`. It runs over settings in which the account is read-only, so nothing could be written even by mistake. *Test:* `unit/auth/provider-check.test.ts` (reads no message, sends nothing and writes nothing). See SEC-168.
+
+**SEC-163. Limits per account, and shared limits really shared (S5a; R11).** Per account: 2 IMAP connections, 1 SMTP, 20 IMAP sign-ins a minute, and a breaker of its own that stops after 3 refused passwords (a newly saved password or the check closes it). The breaker's fingerprint of a panel-stored password is taken from the **sealed** text, never from the password, which could be guessed offline from an unsealed hash (found in review). A daily limit on the account counts on the account's counter. **A limit on all accounts (or on a tag) is one counter for all of them,** charged with the account's own counter in one transaction: before this step a lone shared cap was charged on each account's counter, so it allowed its number once per account although the Policy page said "across all accounts". *Test:* `unit/gateway/quotas.test.ts` (a shared cap is counted once), `unit/gateway/sessions.test.ts` (breaker, leases and login quota per account).
+
+**SEC-164. A password is never shown, and Claude is not told the servers (S5a; R12).** A password is in no page, hidden form field, error, log line, audit row, change summary or change-log line: the form asks for it once and the confirm page asks again. Host names and user names are shown to the owner only; `accounts_list` and `account_info` give Claude the account's id, label, tag, address, connector names and status, with fixed hints that name no server or user. *Test:* `security/provider-leak.test.ts`, `unit/auth/provider-pages.test.ts`.
+
+**SEC-165. Only the owner's apply stores a password (S5a; R13; extends SEC-119).** The `acct:` rows are written only by `applyChange`: `sealAccountPassword` is named only by `src/settings/store.ts`, which computes the row's name again from the servers it seals for. `accountLogin`, `accountBasic` and `accountFingerprint` have pinned callers (SEC-155). `src/core/provider-endpoints.ts`, which the DAV client may import, is held pure by a rule (one value import, no env, network, state or secret). An unused `acct:` row is removed only by **Delete unused secrets**, which also deletes the passwords of removed accounts. *Test:* `security/{source-scan,connector-rules}.test.ts`, `unit/settings/provider-plan.test.ts` (applying).
+
+**SEC-166. No secret without `LINKED_TOKEN_KEY` (S5a; R14).** A change that carries a secret (a provider password, the iCloud password, a web tool's key, an app's client secret) is refused in words, on both settings routes, before it is planned, while the key is missing or weak (`sealing_key_missing`): nothing is saved and the typed value is not kept. This closes S2's internal error for an app secret in the same state. *Test:* `unit/settings/provider-plan.test.ts`, `unit/auth/owner-provider.test.ts`.
+
+**SEC-167. What needs the passkey for provider accounts and the iCloud password (S5a; extends SEC-119).** A provider account is a gateway account like any other, so the classifier judges it on the effective and latent models, and `providersNarrower` (`src/settings/provider-plan.ts`) judges the stored section too, also catching an account that wakes because another was removed:
+
+| Change | Passkey |
+|---|---|
+| Adding an account | yes |
+| Changing a server, port, user name, address, own addresses, kind, tag, folder for a role, extra host, address book or "the server saves sent mail" | yes |
+| Any typed password; setting **or taking back** the iCloud password | yes |
+| Switching an account or ability on; switching read-only or draft-only off | yes |
+| A longer or removed send list, a longer shared-calendar list, a higher or removed limit | yes |
+| Removing an account whose id or mailbox another stored account is waiting for; any change to content this code cannot read | yes |
+| Switching an account or ability off; read-only or draft-only on | no |
+| A shorter list, a first own list, a lower or first limit | no |
+| Removing an account (otherwise); renaming | no |
+| The connection check | no |
+
+Undoing an addition is judged like any change. *Test:* `unit/settings/provider-plan.test.ts`, `unit/settings/plan-property.test.ts` (provider accounts in the generator and the judge), `unit/auth/owner-provider.test.ts`.
+
+**SEC-168. The connection check (S5a).** `POST /owner/provider-account/check` passes the same checks as every state-changing owner form (`Origin`, owner session, content type, CSRF token, single-use action token). It runs only for a **saved** account, so a typed password never leaves before the passkey; a switched-off account can be checked. It resets the account's breaker and drops its cached calendar and contacts homes, tries each service once within 45 seconds, and reports a fixed code in plain words, never a server's own text. **No passkey:** a stolen owner session can make the gateway sign in to a saved account's servers, and list its folders, calendars and address books on the page, as often as it presses the button; it cannot change where the password goes. *Test:* `unit/auth/provider-check.test.ts`.
+
+**Private and metadata addresses, port 25 and certificates** are again checked only by Cloudflare's platform for a provider account: `connect()` and `fetch` refuse private, loopback and link-local targets and port 25, and check the certificate against public authorities. A Worker cannot see what a name resolves to, and local tests cannot prove it.
+
 ---
 
 ## 4. New risks and their mitigations
@@ -2147,7 +2200,7 @@ These remain after the design and are accepted explicitly:
 | 44 | Rules match only what they say: another or a forged sender address, look-alike letters of another script, or (for categories) an unknown sender, another language or an unreadable From gets past them | a stated limit: the filter lowers exposure and is not a guarantee | allow mode, and more rules |
 | 45 | An idempotent replay within 24 hours can return an id from before the filter changed, and a draft Claude wrote can later be hidden from it | stored results are replayed as they were | re-judging stored results |
 | 46 | In a search over several accounts, when an earlier account uses up the 100 model calls allowed per request, a later account is marked "could not be checked" only when something unchecked matched there, which reveals that such a match exists (the same kind as risk 33) | one request has one cap on model calls, shared by the accounts it searches | marking every later AI account as soon as the cap is used up |
-| 47 | `src/gateway/mail-filter/missing.ts` knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until it is added there | only the connectors listed there are wired today | **a precondition for wiring any further mail provider:** add its id there first (CONNECTORS.md §6.6) |
+| 47 | `src/gateway/mail-filter/missing.ts` knows the connector ids by name, so a new IMAP-based connector under a new id would not get the unlisted-mailbox rule until it is added there | only the connectors listed there are wired today | **a precondition for wiring any further mail provider:** add its id there first (CONNECTORS.md §6.6). *S5a did this for `imap`.* |
 
 **S4's residual risks** (web tools; the full list of limits is C§32.8):
 
@@ -2162,6 +2215,26 @@ These remain after the design and are accepted explicitly:
 | 54 | The minute limit is a fixed UTC minute: up to twice the limit across a boundary | the day limits still hold | a sliding window |
 | 55 | A key typed into the address or a fixed header is stored readable and shown on pages | the address is shown in full so the owner can check it; the page says where a key goes | refusing values that look like keys |
 | 56 | The called service learns the gateway's domain from headers Cloudflare adds | the platform adds them | none |
+
+**S5a's residual risks** (accounts at other providers; the full list of limits is C§33.7):
+
+| # | Risk | Why it is accepted | What would close it |
+|---|---|---|---|
+| 57 | A message that sits in several folders (Fastmail's labels mode) is hidden by a folder rule only in the folder named | sender, subject and category rules are not affected; Gmail and Outlook hosts are refused | reading every folder of a message, which IMAP does not offer generally |
+| 58 | A combined folder with no `\All`, `\Flagged` or `\Important` flag is not recognised, so a message hidden by folder can be seen there | the server says nothing about it; the panel says so | a list of such folders per provider |
+| 59 | A provider's own aliases (two host names, two sign-in names), the owner's own Apple Account under another sign-in name included, are not recognised as one mailbox, so the second account has its own filter and switches; the own-iCloud duplicate is checked only when saving | adding one takes the owner's passkey and password | asking the server for a mailbox identity, which the protocols lack |
+| 60 | A calendar counts as shared only if the server reports an owner or a sharing sign; a server that reports `/` as the home leaves only its own permissions between users | writes still keep the send allowlist, backups and entity tags | per-provider rules |
+| 61 | The mail filter keeps settings of their own for at most 33 accounts, fewer than can exist | the settings for all accounts still apply; raising the number would make older versions refuse all mail | a step that older versions can read |
+| 62 | An unreadable `providers` section, or a settings store that does not answer, makes iCloud use the deployment secret again | as before S5a; provider accounts disappear | none without losing iCloud on a store failure |
+| 63 | On the day of the deploy the shared counter starts at zero, so a limit on all accounts can be exceeded once | it happens once | carrying the old counters over |
+| 64 | Private addresses, names that resolve to them, port 25 and certificates are checked only by Cloudflare's platform and cannot be proven locally | a Worker cannot see what a name resolves to | the optional live check |
+| 65 | The shape check of the typed iCloud password only warns, so an Apple Account password could be stored | the page says never to type it | refusing other shapes, which would break if Apple changed the shape |
+| 66 | The hidden change code on the confirm page is derived partly from the typed password | the page is the owner's own, over TLS | a code bound to a random value instead |
+| 67 | The calendar listing note names Apple Calendar when a non-Apple account contributes only skipped events, and the `calendar_respond` description says the organizer is notified for every account | wording only; the result text is right | naming the account of a skipped event; a neutral description |
+| 68 | The CardDAV card index is keyed by account id and collection path and is not cleared by a change of server or user | old data could show only if path and entity tag both matched | keying it by the password reference |
+| 69 | A second iCloud account declared in the config file (not on the panel) would use iCloud's own password for calendars and contacts | no such account is declared | refusing such a binding |
+| 70 | The changed STARTTLS call has not been shown against iCloud's server | the old option is documented as not supported | LIVE-TEST 16.1 |
+| 71 | A stolen owner session can run the connection check of a saved account without the passkey | it cannot change where the password goes, or read mail | a passkey for the check |
 
 ---
 

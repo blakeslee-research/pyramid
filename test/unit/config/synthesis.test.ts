@@ -141,8 +141,10 @@ const FAMILY_BINDING: Readonly<Record<Family, readonly [string, CategoryId, OpCl
   'contacts.read': ['icloud', 'contacts', 'read', false], 'contacts.write': ['icloud', 'contacts', 'write', false],
   // Run 2: no environment synthesizes these (withSettings derives them from panel accounts; overlay.test.ts).
   'm365.mail.read': ['m365', 'mail', 'read', true], 'gmail.mail.read': ['gmail', 'mail', 'read', true],
+  // S5a: derived from stored provider accounts, which no environment synthesizes; 'other' is no account id here.
+  'other.mail.read': ['other', 'mail', 'read', true], 'other.calendar.read': ['other', 'calendar', 'read', true], 'other.contacts.read': ['other', 'contacts', 'read', true],
 };
-const PANEL_FAMILIES: ReadonlySet<Family> = new Set<Family>(['m365.mail.read', 'gmail.mail.read']);
+const PANEL_FAMILIES: ReadonlySet<Family> = new Set<Family>(['m365.mail.read', 'gmail.mail.read', 'other.mail.read', 'other.calendar.read', 'other.contacts.read']);
 
 describe('agreement property over 2,000 seeded random environments', () => {
   it('families, allowlist, caps and self addresses agree with the parsed Config', () => {

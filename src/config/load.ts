@@ -16,6 +16,8 @@
 //    (`panel_id_conflict`);
 //  - the panel's iCloud switches as a MEET on the `icloud` account (they only restrict: an op stays on only when the
 //    deployment and the switch both allow it; read-only and draft-only are OR'ed; switched off = every op off, read-only);
+//  - S5a: the panel's accounts at other providers (`source: 'panel'`, auth kind 'password', up to three bindings: imap, caldav
+//    and carddav, or the three icloud presets for a further Apple Account; the secret of each is the sealed password's name);
 //  - the panel's global daily caps (minimum with the file's) and, in declared mode, its global allowlist (intersected with
 //    the file's; in synthesis mode the overlaid cfg.allowlist already is the panel list under the legacy ceiling);
 //  - one issue per unreadable section (`settings_section_unreadable`) or for an unavailable store (`settings_unavailable`).
@@ -23,9 +25,9 @@
 // policy parser as the file's, so they fail closed the same way. With no stored settings, nothing here changes.
 import { normalizeAddress } from '../core/address';
 import { CONFIG_VARS, DAILY_CAP_SETTINGS, getConfig, isValidGoogleClientId, isValidM365ClientId, isValidM365Tenant,
-  type Config, type PanelOverlay } from '../core/config';
+  modelConfigOf, type Config, type PanelOverlay } from '../core/config';
 import type { Env } from '../core/env';
-import { checkOwnerHost, checkOwnerUrl } from '../core/owner-host';
+import { checkOwnerHost, checkOwnerUrl, checkProviderHost } from '../core/owner-host';
 import { secretPresent } from '../core/secrets';
 import { connectorSpec, OP_CLASSES, type CategoryId, type ConnectorId, type ConnectorSpec,
   type OpClass } from './connectors';
@@ -38,6 +40,7 @@ import {
   type GatewayOAuthApp, type GatewayPanelOAuthApp, type GatewayPolicy, type LegacyLayer, type QuotaAction, type Tag,
 } from './schema';
 import type { AccountSwitches, PanelAccount } from '../settings/doc';
+import type { ProviderAccount } from '../settings/provider-doc';
 
 // ---------------------------------------------------------------------------------------------
 // Test seam: a no-op unless `import.meta.env.MODE === 'test'` (set by Vite/Vitest; undefined in the wrangler bundle).
@@ -382,6 +385,8 @@ interface DeclaredContext {
   vocabulary: ReadonlySet<string>;
   apps: Readonly<Record<string, GatewayOAuthApp>>;
   invalidApps: ReadonlySet<string>;
+  /** S5a: iCloud's password is stored on the panel, so the `icloud` account does not need the Worker secret to be set. */
+  icloudPanelPassword: boolean;
   issues: Issues;
 }
 
@@ -438,7 +443,8 @@ function parseBinding(ctx: DeclaredContext, account: { id: string; tags: Tag[]; 
   const host = checkSettingsHosts(spec, settings, ctx.publicHostname);
   if (host !== null) return raise(host);
   const sc = checkSecretName(secret, ctx.env);
-  if (sc !== null) return raise(sc);
+  const onPanel = ctx.icloudPanelPassword && account.id === 'icloud' && secret === 'APPLE_APP_PASSWORD';
+  if (sc !== null && !(sc === 'secret_missing' && onPanel)) return raise(sc);
 
   const ops = { read: b.ops?.read ?? true, write: b.ops?.write ?? false, send: b.ops?.send ?? false };
   for (const op of OP_CLASSES) {
@@ -561,7 +567,70 @@ function panelAccount(a: Readonly<PanelAccount>, app: GatewayPanelOAuthApp, issu
   };
 }
 
+/** The account policy of a panel account, parsed by the file's policy parser (fails closed the same way). */
+function panelPolicy(a: Readonly<Pick<ProviderAccount, 'id' | 'readOnly' | 'draftOnly' | 'outboundAllowlist' | 'dailyCaps'>>, issues: Issues): GatewayPolicy {
+  const raw: Record<string, unknown> = { readOnly: a.readOnly, draftOnly: a.draftOnly };
+  if (a.outboundAllowlist !== undefined) raw.outboundAllowlist = [...a.outboundAllowlist];
+  if (a.dailyCaps !== undefined) raw.dailyCaps = { ...a.dailyCaps };
+  return parsePolicy(raw, () => issues.add('policy_invalid', { account: a.id }));
+}
+
+/** `k1.<path>` (a calendar id of the account, as stored) → `k2.<account>.<path>`. */
+function k1ToK2(account: string, id: string): string {
+  return id.startsWith('k1.') ? `k2.${account}.${id.slice(3)}` : id;
+}
+
+/**
+ * S5a: one account at another provider as a gateway account. Kind 'standard' uses the generic connectors on the owner's
+ * servers, kind 'icloud' the iCloud presets (their hosts are in their declarations). A service whose settings the connector's
+ * own schema refuses, or whose server this deployment may not name (its own host name: only the deployment knows it), is left
+ * out with an issue. Switched off: no binding at all. The bindings' secret is the NAME of the sealed password; the hosts and
+ * user names a session or request uses come from the login object (src/core/config.ts), never from here.
+ */
+function providerAccount(a: Readonly<ProviderAccount>, publicHostname: string, issues: Issues): GatewayAccount {
+  const tags = [a.tag];
+  const services: Partial<Record<CategoryId, GatewayBinding>> = {};
+  const own = a.kind === 'icloud';
+  const add = (category: CategoryId, connector: ConnectorId, ops: GatewayBinding['ops'], hosts: readonly string[], rawSettings: Record<string, unknown>): void => {
+    const f = { account: a.id, category };
+    const spec = connectorSpec(connector);
+    const s = spec?.settings.safeParse(rawSettings);
+    if (spec === null || s === undefined || !s.success || !isPlainObject(s.data)) { issues.add('connector_settings_invalid', f); return; }
+    if (!own) {
+      const problems = hosts.map((h) => checkProviderHost(h, publicHostname)).filter((p) => p !== null);
+      if (problems.length > 0) { issues.add(problems[0] === 'host_invalid' ? 'host_invalid' : 'host_forbidden', f); return; }
+    }
+    services[category] = {
+      category, connector, tags, ops, username: a.user, smtpUsername: category === 'mail' ? a.smtpUser : null, secret: a.passwordRef, settings: s.data,
+    };
+  };
+  const rootHost = (root: string): string => { try { return new URL(root).host; } catch { return ''; } };
+  if (a.enabled === true) {
+    const { mail, calendar, contacts } = a;
+    if (mail !== null) {
+      const folders = { mailboxOverrides: { ...mail.folders } };
+      add('mail', own ? 'icloud-mail' : 'imap', { read: mail.ops.read === true, write: mail.ops.write === true, send: mail.ops.send === true },
+        [mail.imapHost, mail.smtpHost], own ? folders : { imapHost: mail.imapHost, smtpHost: mail.smtpHost, smtpPort: mail.smtpPort, ...folders });
+    }
+    if (calendar !== null) {
+      const shared = { writableShared: calendar.shared.map((id) => k1ToK2(a.id, id)) };
+      add('calendar', own ? 'icloud-calendar' : 'caldav', { read: calendar.ops.read === true, write: calendar.ops.write === true, send: false },
+        [rootHost(calendar.root), ...calendar.hosts], own ? shared : { root: calendar.root, extraHosts: [...calendar.hosts], ...shared });
+    }
+    if (contacts !== null) {
+      add('contacts', own ? 'icloud-contacts' : 'carddav', { read: contacts.ops.read === true, write: contacts.ops.write === true, send: false },
+        [rootHost(contacts.root), ...contacts.hosts],
+        own ? {} : { root: contacts.root, extraHosts: [...contacts.hosts], ...(contacts.book !== null ? { book: contacts.book } : {}) });
+    }
+  }
+  return {
+    id: a.id, source: 'panel', label: a.label, tags, address: a.address, selfAliases: a.aliases.filter((x) => x !== a.address), timeZone: null,
+    policy: panelPolicy(a, issues), auth: { kind: 'password', username: a.user, secret: a.passwordRef }, services,
+  };
+}
+
 interface OverlayTarget {
+  publicHostname: string;
   mode: 'synthesized' | 'declared';
   accounts: GatewayAccount[];
   oauthApps: Record<string, GatewayOAuthApp>;
@@ -609,6 +678,14 @@ function overlayPanel(panel: PanelOverlay, t: OverlayTarget): GatewayPolicy {
     added++;
   }
   if (added > 0 && t.tagModel[PANEL_ACCOUNT_TAG] === undefined) t.tagModel[PANEL_ACCOUNT_TAG] = { description: null, policy: null };
+
+  // S5a: accounts at other providers. An id already taken (a deployment account, a sign-in account) keeps its account.
+  for (const a of v.providers?.accounts ?? []) {
+    if (a.id === 'icloud' || taken.has(a.id)) { t.issues.add('panel_id_conflict', AccountIdZ.safeParse(a.id).success ? { account: a.id } : {}); continue; }
+    t.accounts.push(providerAccount(a, t.publicHostname, t.issues));
+    taken.add(a.id);
+    if (t.tagModel[a.tag] === undefined) t.tagModel[a.tag] = { description: null, policy: null };
+  }
 
   // Global policy: the panel's daily caps (minimum with the file's), and in declared mode its allowlist.
   let global = t.globalPolicy;
@@ -696,7 +773,8 @@ export function buildGatewayConfig(literal: unknown, env: Env, cfg: Config): Gat
       // Declared mode (§7.3, §7.6).
       mode = 'declared';
       oauthApps = apps;
-      const ctx: DeclaredContext = { env, publicHostname: cfg.hostname, vocabulary: new Set(Object.keys(tagModel)), apps, invalidApps, issues };
+      const ctx: DeclaredContext = { env, publicHostname: cfg.hostname, vocabulary: new Set(Object.keys(tagModel)), apps, invalidApps,
+        icloudPanelPassword: cfg.icloudLogin !== null && cfg.icloudLogin !== undefined, issues };
       const counts = new Map<string, number>();
       for (const raw of file.accounts) {
         const id = isPlainObject(raw) ? raw.id : undefined;
@@ -724,7 +802,7 @@ export function buildGatewayConfig(literal: unknown, env: Env, cfg: Config): Gat
 
     // The panel overlay (Run 2, S2): nothing without stored settings.
     if (cfg.panel !== null && cfg.panel !== undefined) {
-      globalPolicy = overlayPanel(cfg.panel, { mode, accounts, oauthApps, tagModel, globalPolicy, issues });
+      globalPolicy = overlayPanel(cfg.panel, { publicHostname: cfg.hostname, mode, accounts, oauthApps, tagModel, globalPolicy, issues });
     }
 
     return deepFreeze({
@@ -796,8 +874,12 @@ export function getGatewayConfig(env: Env): GatewayConfig {
  * The gateway model for `env`, derived from `cfg` (the `Config` the caller already holds: getConfig(env) in the Worker,
  * the request's settings overlay of it on /mcp (src/mcp/handler.ts), a parsed test Config in tests). Same memo and test
  * seam as getGatewayConfig. Never throws (outside the test seam's forced failure).
+ *
+ * S5a: one account's scoped Config (accountConfig) has no model of its own: it reads the model of the request it was made for,
+ * so policies, caps and bindings come from one place.
  */
-export function getGatewayConfigFor(env: Env, cfg: Config): GatewayConfig {
+export function getGatewayConfigFor(env: Env, given: Config): GatewayConfig {
+  const cfg = modelConfigOf(given);
   const override = isTestMode() ? gatewayOverride : null;
   if (override !== null && override.failWith !== null) throw override.failWith;
   try {

@@ -1,5 +1,7 @@
 // CalDAV protocol integration test (DESIGN §10.4, workstream C): the real CalendarService, DavClient and discovery
-// against Radicale, through the harness's pinned-host test egress (test-egress.ts). Opt-in: needs the servers from
+// against Radicale, through the harness's pinned-host test egress (test-egress.ts). S5a: Radicale is an account at another
+// provider here, so the GENERIC caldav connector runs (wide routes, .well-known, the account's login); the iCloud preset
+// still refuses a server with other path shapes. Opt-in: needs the servers from
 // test/integration/README.md (`pnpm test:integration`). Covers discovery, calendar listing, local expansion of the
 // seeded recurring event (with an EXDATE), CRUD with recurrence and an override, the attendee gate, conflicts and
 // backups. iCloud-specific quirks (sharing props, 503s, lost responses) are covered by the unit tests.
@@ -9,7 +11,9 @@ import { createCalendarEntry as createCalendarService } from '../../src/categori
 import { BridgeError } from '../../src/core/errors';
 import { encodePathId } from '../../src/core/ids';
 import type { CalendarService } from '../../src/core/services';
-import { createIntegrationContext, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
+import {
+  createIntegrationContext, createProviderContext, loadEndpoints, PROVIDER_ACCOUNT, PROVIDER_HOST, type Endpoints, type IntegrationContext,
+} from './test-egress';
 
 let ep: Endpoints;
 
@@ -18,9 +22,9 @@ beforeAll(() => {
 });
 
 /** A fresh context per test: its own FakeState, logger and a 60 s service deadline. */
-function fresh(): { ctx: IntegrationContext; svc: CalendarService } {
-  const ctx = createIntegrationContext({ endpoints: ep, env: { OWNER_TIMEZONE: 'Europe/Berlin' } });
-  return { ctx, svc: createCalendarService(ctx.deps, ctx.sctx) };
+async function fresh(): Promise<{ ctx: IntegrationContext; svc: CalendarService }> {
+  const ctx = await createProviderContext({ endpoints: ep, env: { OWNER_TIMEZONE: 'Europe/Berlin' } });
+  return { ctx, svc: createCalendarService(ctx.deps, ctx.sctx, PROVIDER_ACCOUNT) };
 }
 
 async function codeOf(p: Promise<unknown>): Promise<string> {
@@ -34,7 +38,7 @@ async function codeOf(p: Promise<unknown>): Promise<string> {
 
 /** The raw body of an event as the server stores it (read through the product's own DavClient). */
 async function serverBody(ctx: IntegrationContext, path: string): Promise<string> {
-  return (await ctx.davClient('caldav').get(`https://caldav.icloud.com${path}`)).body;
+  return (await ctx.davClient('caldav').get(`https://${PROVIDER_HOST}${path}`)).body;
 }
 
 function participants(ics: string): string[] {
@@ -46,8 +50,13 @@ function participants(ics: string): string[] {
 const unique = (): string => `itest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
 describe('CalDAV against Radicale', () => {
+  it('the iCloud preset still refuses a server with other path shapes: its routes are narrow', async () => {
+    const ctx = createIntegrationContext({ endpoints: ep });
+    expect(await codeOf(createCalendarService(ctx.deps, ctx.sctx).listCalendars())).toBe('internal:route_refused');
+  });
+
   it('lists the seeded calendars as writable, unshared event calendars', async () => {
-    const { svc } = fresh();
+    const { svc } = await fresh();
     const cals = await svc.listCalendars();
     const ids = cals.map((c) => c.id);
     expect(ids).toContain(encodePathId('k1', ep.dav.calendarPath));
@@ -57,7 +66,7 @@ describe('CalDAV against Radicale', () => {
   });
 
   it('expands the seeded weekly standup locally, honouring its EXDATE, its moved override and Berlin time', async () => {
-    const { svc } = fresh();
+    const { svc } = await fresh();
     const page = await svc.listEvents({
       start: { date: '2026-11-01' }, end: { date: '2026-12-01' }, calendarIds: [encodePathId('k1', ep.dav.calendarPath)], limit: 200,
     });
@@ -73,7 +82,7 @@ describe('CalDAV against Radicale', () => {
   });
 
   it('creates, edits one instance, deletes one instance, edits the series and deletes it (with backups)', async () => {
-    const { ctx, svc } = fresh();
+    const { ctx, svc } = await fresh();
     const calendarId = encodePathId('k1', ep.dav.scratchCalendarPath);
     const title = unique();
     const created = await svc.createEvent({
@@ -121,11 +130,11 @@ describe('CalDAV against Radicale', () => {
     expect(del.backupId).not.toBeNull();
     expect(await codeOf(svc.getEvent(created.eventId))).toBe('not_found');
     expect(ctx.state.backups.map((b) => b.meta.op)).toEqual(['update', 'update', 'update', 'delete']);
-    expect(ctx.state.quotaUsed('deletes', 'utc-day')).toBe(1);
+    expect(ctx.state.quotaUsed(`deletes@a:${PROVIDER_ACCOUNT}`, 'utc-day')).toBe(1);
   });
 
   it('applies the attendee gate on create: allowlisted invitees are written, anything else is stripped', async () => {
-    const { ctx, svc } = fresh();
+    const { ctx, svc } = await fresh();
     const calendarId = encodePathId('k1', ep.dav.scratchCalendarPath);
     const owner = ctx.cfg.mail!.address;
     const friend = ep.accounts.friend.address.toLowerCase();

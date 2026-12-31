@@ -329,13 +329,26 @@ function classEnd(src: string, i: number): number {
  * after a literal '/' and is followed by a literal '/' or the end of the pattern; its body has no group, no alternative
  * and no '/' (and the dialect keeps '/' out of every class); every '/' before it is a plain top-level literal with no
  * quantifier. Then the capture's text is exactly that segment. The handle checks that again on every match.
+ *
+ * S5a: a NEGATIVE answer counts from the end. When the number of segments BEFORE the capture varies (the wide DAV routes of
+ * the generic connectors, `/(?:SEG/){0,7}(?<owner>SEG)/...`), the answer is -2, the second-to-last segment, provided the
+ * capture starts a segment (after a '/', or after a counted group that ends in one), stands outside every group, and what
+ * follows it is one '/' and then a tail holding no '/' at all (nothing, or the item's segment): then every match ends
+ * `/<owner>/<tail>`. A pattern with a fixed index answers it as before.
  */
 function ownerSegmentOf(src: string, name: string): number | null {
   const open = `(?<${name}>`;
   const at = src.indexOf(open);
-  if (at <= 0 || src[at - 1] !== '/') return null;
+  if (at <= 0) return null;
+  // Right after a literal '/', or (S5a) after `(?:…/){m,n}`; with no repetition the '/' before that group precedes it. The
+  // handle checks on every match that the capture is the whole segment, so a pattern this misjudges binds nothing.
+  const direct = src[at - 1] === '/';
+  const brace = src.lastIndexOf('{', at - 1);
+  if (!direct && !(src[at - 1] === '}' && brace >= 2 && src[brace - 1] === ')' && src[brace - 2] === '/')) return null;
   let depth = 0;
   let slashes = 0;
+  // False once a '/' before the capture is in a group or quantified: the number of segments before it then varies.
+  let fixed = direct;
   for (let i = 0; i < at; i++) {
     const c = src[i]!;
     if (c === '[') {
@@ -359,7 +372,7 @@ function ownerSegmentOf(src: string, name: string): number | null {
     }
     if (!slash) continue;
     const next = src[i + 1];
-    if (depth !== 0 || next === '?' || next === '*' || next === '+' || next === '{') return null;
+    if (depth !== 0 || next === '?' || next === '*' || next === '+' || next === '{') fixed = false;
     slashes++;
   }
   if (depth !== 0) return null;
@@ -382,7 +395,27 @@ function ownerSegmentOf(src: string, name: string): number | null {
   }
   const rest = src.slice(i + 1);
   if (rest !== '' && rest[0] !== '/' && !rest.startsWith('\\/')) return null;
-  return slashes;
+  if (fixed) return slashes;
+  return rest[0] === '/' && oneSegmentTail(rest.slice(1)) ? -2 : null;
+}
+
+/** True when the pattern text `tail` can match no '/': no literal '/' (the path dialect keeps '/' out of every class). */
+function oneSegmentTail(tail: string): boolean {
+  for (let i = 0; i < tail.length; i++) {
+    const c = tail[i]!;
+    if (c === '[') {
+      const end = classEnd(tail, i);
+      if (end < 0) return false;
+      i = end;
+      continue;
+    }
+    if (c === '/') return false;
+    if (c === '\\') {
+      if (tail[i + 1] === '/') return false;
+      i++;
+    }
+  }
+  return true;
 }
 
 // D4c-mail-1 (plan §2.9 item 3): every security decision below that uses a built-in uses the CAPTURED one from
@@ -898,8 +931,10 @@ export function createConnectorHandles<S>(input: ConnectorInstanceInput<S>): Con
     if (o === undefined || o.segment === null) return null;
     const segs = m.pathname.split('/');
     const capture = m.captures[o.name];
-    if (o.segment >= segs.length || capture === undefined || segs[o.segment] !== capture.raw) return null;
-    return segs.slice(0, o.segment + 1).join('/');
+    // S5a: a negative segment counts from the end (ownerSegmentOf); segment 0 is the empty text before the first '/'.
+    const at = o.segment < 0 ? segs.length + o.segment : o.segment;
+    if (at < 1 || at >= segs.length || capture === undefined || segs[at] !== capture.raw) return null;
+    return segs.slice(0, at + 1).join('/');
   }
 
   /**

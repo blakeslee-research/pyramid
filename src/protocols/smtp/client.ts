@@ -1,5 +1,6 @@
-// SMTP submission client (DESIGN s.9.2, SEC-26) over an injected ByteTransport (plaintext on 587, then STARTTLS).
-// - STARTTLS is mandatory: not advertised, a refused or failed upgrade, or bytes buffered at the upgrade point
+// SMTP submission client (DESIGN s.9.2, SEC-26) over an injected ByteTransport (plaintext on 587, then STARTTLS; or, S5a, a
+// connection that has TLS from its start, port 465, on which STARTTLS is never spoken).
+// - On a plaintext connection STARTTLS is mandatory: not advertised, a refused or failed upgrade, or bytes buffered at the upgrade point
 //   (StreamReader.release() throws) -> fail closed, connection closed, nothing else sent. AUTH only after TLS.
 // - Envelope addresses are strictly validated bare addresses (normalizeAddress); the caller passes only the outbound
 //   gate's `recipients`.
@@ -108,7 +109,7 @@ export class SmtpClient {
 
   /** Capabilities from the most recent EHLO (after STARTTLS, only the post-TLS EHLO counts). */
   get capabilities(): ReadonlyMap<string, string> { return this.caps; }
-  /** True once STARTTLS has completed. */
+  /** True once the connection has TLS (STARTTLS completed, or TLS from the start). */
   get secure(): boolean { return this.state === 'tls' || this.state === 'authed'; }
 
   // ------------------------------------------------------------------ low level
@@ -184,9 +185,12 @@ export class SmtpClient {
    * Greeting (220), EHLO, STARTTLS (mandatory), EHLO again over TLS. Errors (connection closed on every one):
    * upstream_unavailable with reason greeting_rejected | ehlo_rejected | starttls_missing | starttls_failed |
    * unexpected_buffered_data | timeout | eof | deadline | bad_reply | reply_too_long.
+   * With `implicitTls` the caller opened the transport with TLS from the start (port 465): greeting and one EHLO, no STARTTLS,
+   * whatever the server offers. Never set it for a plaintext transport: AUTH is sent after it.
    */
-  async start(): Promise<void> {
+  async start(o: { readonly implicitTls?: boolean } = {}): Promise<void> {
     if (this.state !== 'new') throw fail('internal');
+    const implicitTls = o.implicitTls === true;
     await this.guarded(async () => {
       const t = this.transport;
       try {
@@ -200,6 +204,12 @@ export class SmtpClient {
       const greeting = await this.readReply();
       if (greeting.code !== 220) throw unavailable('greeting_rejected');
       await this.ehlo();
+      if (implicitTls) {
+        // A transport that can still be upgraded is a plaintext one: never go on to AUTH over it.
+        if (typeof t.startTls === 'function') throw fail('internal');
+        this.state = 'tls';
+        return;
+      }
       if (!this.caps.has('STARTTLS') || typeof t.startTls !== 'function') throw unavailable('starttls_missing');
       await this.command('STARTTLS');
       const r = await this.readReply();
@@ -226,7 +236,7 @@ export class SmtpClient {
   }
 
   /**
-   * AUTH PLAIN with an initial response (only after STARTTLS). 235 -> ok. 535/534 -> upstream_auth_failed (the
+   * AUTH PLAIN with an initial response (only over TLS). 235 -> ok. 535/534 -> upstream_auth_failed (the
    * session reports it to the circuit breaker). PLAIN not advertised -> upstream_unavailable{auth_unavailable};
    * 4xx -> upstream_unavailable{auth_temporary}; anything else -> upstream_unavailable{auth_rejected}.
    * The connection is closed on every error.

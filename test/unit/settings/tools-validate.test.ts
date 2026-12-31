@@ -126,7 +126,7 @@ describe('a present but unreadable tools section fails closed: every built-in hi
   });
 
   it('failClosedFor names tools like any section', () => {
-    expect(failClosedFor(['tools'])).toEqual({ apps: null, accounts: null, icloud: null, policy: null, tools: FAIL_CLOSED.tools, mailFilter: null, web: null });
+    expect(failClosedFor(['tools'])).toEqual({ apps: null, accounts: null, icloud: null, policy: null, tools: FAIL_CLOSED.tools, mailFilter: null, web: null, providers: null });
   });
 });
 

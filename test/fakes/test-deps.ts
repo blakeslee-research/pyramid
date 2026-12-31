@@ -137,7 +137,7 @@ export function createTestDeps(o: TestDepsOptions = {}): TestDeps {
   });
   const egressCalls: TestDeps['egressCalls'] = [];
   const egress: Egress = {
-    openTcp: (service, timeoutMs) => { egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs); },
+    openTcp: (service, timeoutMs, login) => { egressCalls.push({ kind: 'tcp', detail: service }); return real.openTcp(service, timeoutMs, login); },
     davFetch: (req) => { egressCalls.push({ kind: 'dav', detail: `${req.method} ${req.url}` }); return real.davFetch(req); },
     linkedFetch: (req) => { egressCalls.push({ kind: 'linked', detail: `${req.target} ${req.path}` }); return real.linkedFetch(req); },
   };

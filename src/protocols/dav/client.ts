@@ -8,6 +8,7 @@ import { BridgeError } from '../../core/errors';
 import { strongEtag, strongEtagOrNull } from '../../core/etag';
 import { LIMITS } from '../../core/limits';
 import type { Logger } from '../../core/log';
+import { davHostAllowed, type PasswordOwner } from '../../core/provider-endpoints';
 import { withRetry } from '../../core/retry';
 import { isValidPath, splitAbsoluteHref } from './href';
 import { parseMultistatus, parseMultistatusDetailed, type DavResponse } from './multistatus';
@@ -15,7 +16,8 @@ import { childNamed, parseXml } from './xml';
 
 type Method = 'PROPFIND' | 'REPORT' | 'GET' | 'PUT' | 'DELETE';
 
-/** Per-service host check (stricter than the egress pin, which admits both DAV hosts). */
+/** Per-service host check without a login (iCloud with the Worker secret; stricter than the egress pin, which admits both DAV
+ *  hosts). With a login the hosts are the login's own (davHostAllowed). */
 const SERVICE_HOST_RE: Readonly<Record<DavService, RegExp>> = {
   caldav: /^(p\d{1,3}-)?caldav\.icloud\.com$/,
   carddav: /^(p\d{1,3}-)?contacts\.icloud\.com$/,
@@ -65,6 +67,12 @@ export interface DavCircuit {
 
 export interface DavClientOptions {
   egress: Egress; service: DavService; circuit: DavCircuit; log: Logger; sctx: ServiceContext;
+  /**
+   * S5a: the account's login (passwordLoginOf), when it is not iCloud with the Worker secret. It is passed on every
+   * davFetch, where it decides the hosts and the password together; this client admits the same hosts (davHostAllowed).
+   * Absent: iCloud's hosts, and no `login` property on the request, exactly as before.
+   */
+  login?: PasswordOwner;
 }
 
 export class DavClient {
@@ -165,15 +173,20 @@ export class DavClient {
   private checkUrl(url: string): void {
     const abs = typeof url === 'string' ? splitAbsoluteHref(url) : null;
     if (abs === null || !isValidPath(abs.path) || abs.origin.includes(':', 6)) throw new BridgeError('internal');
-    const host = abs.origin.slice('https://'.length);
-    if (!SERVICE_HOST_RE[this.service].test(host)) throw new BridgeError('internal');
+    if (!this.isServiceHost(abs.origin.slice('https://'.length))) throw new BridgeError('internal');
+  }
+
+  /** The per-service host rule: the login's own hosts for this service, or iCloud's without a login. */
+  private isServiceHost(host: string): boolean {
+    const login = this.o.login;
+    return login === undefined ? SERVICE_HOST_RE[this.service].test(host) : davHostAllowed(login, this.service, host);
   }
 
   /** True when `url` is an absolute https URL on this client's own service host (the per-service rule `checkUrl` applies to requests). */
   private isServiceUrl(url: unknown): boolean {
     const abs = typeof url === 'string' ? splitAbsoluteHref(url) : null;
     if (abs === null || abs.origin.includes(':', 6)) return false;
-    return SERVICE_HOST_RE[this.service].test(abs.origin.slice('https://'.length));
+    return this.isServiceHost(abs.origin.slice('https://'.length));
   }
 
   /**
@@ -228,6 +241,7 @@ export class DavClient {
             service: this.service, method, url, headers, ...(body !== undefined ? { body } : {}),
             timeoutMs: Math.min(LIMITS.davRequestMs, remaining), maxResponseBytes: LIMITS.davMaxResponseBytes,
             ...(onRedirect !== undefined ? { onRedirect } : {}),
+            ...(this.o.login !== undefined ? { login: this.o.login } : {}),
           });
         } catch (e) {
           const reason = e instanceof BridgeError ? e.detail.reason : 'network';

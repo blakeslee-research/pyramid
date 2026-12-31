@@ -9,7 +9,7 @@ Starting the Worker under `wrangler dev` is itself a check: workerd refuses work
 (for example generating random values at module load), which the unit-test runtime tolerates. If the Worker does not
 come up, `start-worker.sh` exits and the log in `/tmp/wrangler.log` shows why.
 
-What it covers, in order (225 checks in the script; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
+What it covers, in order (241 checks in a run with `LINKED_TOKEN_KEY` set, as `start-worker.sh` sets it; it prints each as PASS or FAIL; the numbering below groups them by topic, and the script's own step numbers differ slightly in order):
 
 1. **First-time setup.**
    - The throwaway `SETUP_TOKEN` is strong (random, 48 characters).
@@ -31,6 +31,14 @@ What it covers, in order (225 checks in the script; it prints each as PASS or FA
      for it), confirm with the passkey, and see that the key is shown nowhere. The tool is in Claude's tool list; the
      test button answers "refused" because the `.invalid` host cannot be reached; Activity names the call with no account
      and no typed value. Switching it off and removing it need no passkey.
+   - **Accounts at other providers (S5a, step 9d in the script).** Accounts offers five ready-made choices. An account is
+     added under "Other" with server names under `.invalid`, which never resolve: a refused form keeps what was typed but
+     not the password, the confirm page names the servers, what Claude may do and the mail filter and asks for the passkey,
+     and the password appears in no page. "Check the connection" then says per service that it did not work (a real server
+     is needed to see folders and calendars: unit tests and the live test cover that). Switching sending off needs no
+     passkey, a new password does, removing needs none and the clean-up deletes the stored password. The iCloud
+     app-specific password is set with the passkey and taken back again. In a run without `LINKED_TOKEN_KEY` the step only
+     checks that a client secret, an account password and the iCloud password are each refused in words.
    - **Mail filter (F1).** The page renders with no filter and says what a caught message means. A value that is not a
      domain is refused (422). Adding a block rule and ticking the Financial category need no passkey. The test box
      answers with the rule, with the category, and "Would be shown". With the rule in place, tool calls through the

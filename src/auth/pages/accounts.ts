@@ -13,9 +13,10 @@ import {
   type FormTokens,
 } from './layout';
 import { healthText } from './overview';
+import { passwordStateLine, providerSwitchFields, providerSwitchesSummary } from './provider-account';
 import type {
   AccountCardView, AccountCategory, AccountOp, AccountsManageView, AccountsView, AccountUsageView, LinkedAccountView, PanelAccountView,
-  SignInView, SwitchesView,
+  ProviderAccountSummaryView, ProviderManageView, SignInView, SwitchesView,
 } from './types';
 
 /** Where a sign-in starts (src/auth/link-account.ts): a GET with the session, never a form. */
@@ -129,6 +130,55 @@ ${manageBlock(t, a)}
 </article>`;
 }
 
+/** S5a: said where a card is for an account at another provider that is switched off (or cannot be used). */
+export const PASSWORD_LEFTOVERS_TEXT = 'These accounts were removed from the settings, but their stored password was not deleted yet. Claude cannot use them.';
+export const PROVIDER_DROPPED_TEXT = 'This stored account cannot be used by this version of Pyramid, so Claude does not see it.';
+
+/** The management part of the card of an account at another provider. */
+function providerBlock(t: FormTokens, a: ProviderAccountSummaryView): string {
+  const toggle = settingsButton(t, 'account-switches', { account: a.id, ...providerSwitchFields(a.switches, !a.switches.enabled) },
+    a.switches.enabled ? 'Switch off' : 'Switch on');
+  return `<div class="manage" data-manage="${esc(a.id)}">
+<p class="sub">${a.kind === 'icloud' ? 'Another Apple Account' : 'Another provider'}, signs in with a password</p>
+<p data-switches>${esc(providerSwitchesSummary(a.switches))}</p>
+<p>${passwordStateLine(a.password)}</p>
+<div class="actions">${toggle} <a href="/owner/provider-account?id=${esc(encodeURIComponent(a.id))}">Check the connection, change or remove</a></div>
+</div>`;
+}
+
+/** A card for an account at another provider that the gateway configuration does not list (switched off, say). */
+function providerOnlyCard(t: FormTokens, a: ProviderAccountSummaryView): string {
+  const state = a.switches.enabled ? badge('attention', 'Not available') : badge('off', 'Off');
+  return `<article class="card" data-account="${esc(a.id)}">
+<div class="head"><div><h3>${esc(a.label)}</h3><div class="sub"><code>${esc(a.id)}</code></div></div>${state}</div>
+${providerBlock(t, a)}
+</article>`;
+}
+
+/** The accounts at other providers: the way to add one, the cards the configuration does not list, and what is left over. */
+function providerSection(v: AccountsView, p: ProviderManageView | undefined): { top: string; extraCards: string; bottom: string } {
+  if (p === undefined) return { top: '', extraCards: '', bottom: '' };
+  if (p.accounts === null) {
+    return { top: '<p class="warn" id="provider-accounts-unavailable">The accounts at other providers could not be read just now. Reload the page to try again.</p>', extraCards: '', bottom: '' };
+  }
+  const listed = new Set((v.accounts ?? []).map((c) => c.id));
+  const extraCards = p.accounts.filter((a) => !listed.has(a.id)).map((a) => providerOnlyCard(v, a)).join('\n');
+  const problems = p.problems.length === 0 ? ''
+    : `<div class="warn" id="provider-problems"><strong>Accounts at other providers:</strong><ul>${p.problems.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>\n`;
+  const top = `${problems}<p id="add-provider-account"><a class="button" href="/owner/provider-account?new=1">Add an account at another provider</a></p>`;
+  let bottom = '';
+  if (p.dropped.length > 0) {
+    bottom += `<h2>Stored accounts that cannot be used</h2>
+<ul id="provider-dropped">${p.dropped.map((id) => `<li data-dropped="${esc(id)}"><code>${esc(id)}</code>: ${esc(PROVIDER_DROPPED_TEXT)} ${settingsButton(v, 'provider-remove', { account: id }, 'Remove')}</li>`).join('')}</ul>\n`;
+  }
+  if (p.passwordLeftovers !== null && p.passwordLeftovers.length > 0) {
+    bottom += `<h2>Passwords left from removed accounts</h2>
+<p>${esc(PASSWORD_LEFTOVERS_TEXT)}</p>
+<ul id="password-leftovers">${p.passwordLeftovers.map((id) => `<li data-leftover="${esc(id)}"><code>${esc(id)}</code> <form class="inline" method="post" action="/owner/account/remove-cleanup">${hiddenFields(v, { account: id })}<button type="submit">Delete this password</button></form></li>`).join('')}</ul>`;
+  }
+  return { top, extraCards, bottom };
+}
+
 /** Add account, the panel-only cards, and the leftovers of unfinished removals. */
 function manageSection(v: AccountsView, m: AccountsManageView): { top: string; extraCards: string; bottom: string } {
   if (m.panelOff) return { top: `<p class="warn" id="panel-off">${esc(PANEL_OFF_TEXT)}</p>`, extraCards: '', bottom: '' };
@@ -159,7 +209,11 @@ function manageSection(v: AccountsView, m: AccountsManageView): { top: string; e
 <p>These accounts were removed from the settings, but their stored sign-in was not deleted yet. Claude cannot use them.</p>
 <ul id="leftovers">${rows}</ul>`;
   }
-  return { top: `${signedIn}${unavailable}${add}`, extraCards: extra, bottom };
+  const other = providerSection(v, m.providers);
+  return {
+    top: `${signedIn}${unavailable}${add}${other.top}`, extraCards: [extra, other.extraCards].filter((x) => x !== '').join('\n'),
+    bottom: [bottom, other.bottom].filter((x) => x !== '').join('\n'),
+  };
 }
 
 /** The linking area while linking is switched off (GATEWAY-P4b plan §3). */
@@ -173,6 +227,8 @@ export const REMOVED_MAIL_UNAVAILABLE_TEXT = 'Where removed mail goes is unavail
 export const REMOVED_MAIL_TRASH_CONFIRM = 'Send removed mail to Trash from now on? iCloud deletes messages in Trash after about 30 days.';
 /** Shown instead of the cards when the account configuration could not be read. */
 export const ACCOUNTS_LIST_UNAVAILABLE_TEXT = 'The account configuration could not be read just now. Reload the page to try again.';
+/** S5a: under the cards when there is more than one account: a limit for all accounts is counted once. */
+export const SHARED_LIMITS_TEXT = 'A limit set for all accounts on the Policy page is one total for all of them together, so each account shows the same count for it. A limit set on one account counts that account only.';
 /** Shown when no account is configured. */
 export const NO_ACCOUNTS_TEXT = 'No account is configured.';
 
@@ -337,17 +393,20 @@ export function accountsPage(v: AccountsView, nonce: string): string {
   const m = v.manage;
   const managed = m === undefined ? null : manageSection(v, m);
   const panelOf = new Map((m?.panelAccounts ?? []).map((a) => [a.id, a]));
+  const providerOf = new Map((m?.providers?.accounts ?? []).map((a) => [a.id, a]));
   const extraFor = (a: AccountCardView): string => {
     if (m === undefined || m.panelOff) return '';
     if (a.id === 'icloud') return iCloudManage(m);
     const p = panelOf.get(a.id);
-    return p === undefined ? '' : manageBlock(v, p);
+    if (p !== undefined) return manageBlock(v, p);
+    const other = providerOf.get(a.id);
+    return other === undefined ? '' : providerBlock(v, other);
   };
   let list: string;
   if (v.accounts === null) list = `<p class="warn" id="accounts-unavailable">${esc(ACCOUNTS_LIST_UNAVAILABLE_TEXT)}</p>`;
   else if (v.accounts.length === 0 && (managed === null || managed.extraCards === '')) list = `<div class="empty" id="accounts-empty">${esc(NO_ACCOUNTS_TEXT)}</div>`;
   else list = `<div class="cards" id="accounts">${v.accounts.map((a) => card(a, extraFor(a))).join('\n')}${managed?.extraCards ?? ''}</div>
-<p class="muted">Usage counts the UTC day <code>${esc(v.usageDay)}</code>; a daily limit starts again at 00:00 UTC.</p>`;
+<p class="muted">Usage counts the UTC day <code>${esc(v.usageDay)}</code>; a daily limit starts again at 00:00 UTC.</p>${v.accounts.length > 1 ? `\n<p class="muted" id="shared-limits">${esc(SHARED_LIMITS_TEXT)}</p>` : ''}`;
   if (managed !== null) list = `${managed.top}\n${list}\n${managed.bottom}`;
   const problems = v.problems.length === 0 ? ''
     : `<div class="warn" id="config-problems"><strong>Configuration problems:</strong><ul>${configProblemItems(v.problems).map((p) => `<li>${p}</li>`).join('')}</ul></div>\n`;

@@ -5525,7 +5525,8 @@ from calendar, both kept from the old code:
 anything else; both connectors have all three). The closed error vocabulary is `invalid_input{field: id}`,
 `not_found{addressbook_missing}`, `upstream_unavailable` with the discovery, href and XML reasons, and bare `internal`
 (`CONTACTS_CONNECTOR_ERRORS`, tied to the connector code by an errors-scan test). No binding uses the generic `carddav`
-connector (P8).
+connector (P8). *(2026-12-31, S5a: the panel's provider accounts use it, and an optional eighth method, `listBooks`,
+lists the address books for the owner's connection check, C§33.)*
 
 | Tool | Requests, in order | Binding |
 |---|---|---|
@@ -5820,7 +5821,7 @@ Taking does not consume. Listings (`mail_list_folders`, `calendar_list_calendars
 (bare for `icloud`). With caps at **two or more** scopes (a declared configuration only; the shipped one never): one `consumeQuotas` call (its first caller), each
 scope on its own key plus the account's own key counted, a refusal reports the cap of the first scope that refuses; a newly counted scope starts at zero on the day it
 is first used. **Known limit:** a cap at a single scope that is not the account (for example one global cap shared by several accounts) is still enforced per account;
-to be fixed before declared multi-account configurations are used. `grantViewPut(grant, configHash, view)` and `grantViewGet(grant, configHash|null)` ship on the
+to be fixed before declared multi-account configurations are used. *(2026-12-31, S5a: fixed; a cap on any scope other than the account's own is now charged with one `consumeQuotas`, C§33.4.)* `grantViewPut(grant, configHash, view)` and `grantViewGet(grant, configHash|null)` ship on the
 Durable Object **with no caller** (first caller D7a; the scan rule names it): `grant` `[A-Za-z0-9_-]{1,64}`, `configHash` 64 lowercase hex, `view` JSON text of at most 16 KiB
 (else an invalid argument, nothing written); at most 8 rows per grant and 1,024 in all (oldest evicted); rows unused for 400 days are swept in `alarm()`, at most 1,000 per
 run; `grantViewGet` returns `{configHash, view, at}` and refreshes the row's time. No `grant_views` row is written in this step.
@@ -6903,7 +6904,7 @@ The section `web` holds the definitions (never a key, only its reference); keys 
 
 ### C§32.7 Proof
 
-`test/unit/settings/web-{doc,plan}.test.ts`, `test/unit/core/{owner-host,web-egress}.test.ts`, `test/unit/gateway/web-tools/{request,run}.test.ts` (with a seeded property test: whatever the input, the host, method, number of path segments, header names and JSON shape are the template's), `test/unit/mcp/web-tools.test.ts` (with no web tool on: the same bytes), `test/unit/auth/web-tools-{form,pages,test}.test.ts`, `test/e2e/web-tools.test.ts`, `test/security/web-tools-leak.test.ts`, the scan rules of SEC-150, the owner browser check, and the rollback rehearsal F1 (`40dfa6b`) → S4 → F1 → S4 on one persisted store (`test/e2e/rollback-rehearsal.sh`). The rehearsal shows: S4 on F1's store is identical to F1 until a web tool is saved; back on F1 the tools, instructions and accounts are exactly F1's, a web tool call is refused, the mail filter still applies, the panel pages answer, and the key, web counters and web audit row are byte-identical; F1 editing settings keeps the `web` section verbatim; forward again the web tools are back and the same key opens. The integration suite (`test:integration`, not part of the checked deploy) has 9 CalDAV and CardDAV failures against the local test server; they occur on F1 as well and are not from S4. The service in every test is a fake; **no real web service has been called by the build or its tests**, and Cloudflare's address blocking cannot be tested locally.
+`test/unit/settings/web-{doc,plan}.test.ts`, `test/unit/core/{owner-host,web-egress}.test.ts`, `test/unit/gateway/web-tools/{request,run}.test.ts` (with a seeded property test: whatever the input, the host, method, number of path segments, header names and JSON shape are the template's), `test/unit/mcp/web-tools.test.ts` (with no web tool on: the same bytes), `test/unit/auth/web-tools-{form,pages,test}.test.ts`, `test/e2e/web-tools.test.ts`, `test/security/web-tools-leak.test.ts`, the scan rules of SEC-150, the owner browser check, and the rollback rehearsal F1 (`40dfa6b`) → S4 → F1 → S4 on one persisted store (`test/e2e/rollback-rehearsal.sh`). The rehearsal shows: S4 on F1's store is identical to F1 until a web tool is saved; back on F1 the tools, instructions and accounts are exactly F1's, a web tool call is refused, the mail filter still applies, the panel pages answer, and the key, web counters and web audit row are byte-identical; F1 editing settings keeps the `web` section verbatim; forward again the web tools are back and the same key opens. The integration suite (`test:integration`, not part of the checked deploy) has 9 CalDAV and CardDAV failures against the local test server; they occur on F1 as well and are not from S4. *(2026-12-31, S5a: their cause, generic DAV routes that had only iCloud's path shapes, is repaired, GATEWAY-DESIGN §20.6; for the suite's result see S5a's commit message.)* The service in every test is a fake; **no real web service has been called by the build or its tests**, and Cloudflare's address blocking cannot be tested locally.
 
 ### C§32.8 Limits
 
@@ -6928,11 +6929,102 @@ Each is real in the code as built.
 
 ### C§32.9 Decisions, what exists after, rollback
 
-**Decisions.** Appendix A decisions 145 to 167 (D§20.5); the new requirements are SEC-139 to SEC-152. **Exists after S4:** everything above. **Next** is S5 (accounts of other providers: any IMAP and SMTP mail, CalDAV, CardDAV; the iCloud password on the panel; settings download and restore). **Rollback** is one step to F1 (`40dfa6b`), C§32.6. Going back further than F1 shows filtered mail (C§31.11).
+**Decisions.** Appendix A decisions 145 to 167 (D§20.5); the new requirements are SEC-139 to SEC-152. **Exists after S4:** everything above. **Next** is S5 (accounts of other providers: any IMAP and SMTP mail, CalDAV, CardDAV; the iCloud password on the panel; settings download and restore). *(2026-12-31: S5 arrives as two steps; S5a, the accounts and the password, is built, C§33; next is S5b.)* **Rollback** is one step to F1 (`40dfa6b`), C§32.6. Going back further than F1 shows filtered mail (C§31.11).
 
 ### C§32.10 Corrections to the sections above
 
 Dated pointers sit where a statement became untrue: C§30.4 (an unreadable `tools` section does not hide web tools), C§30.10 (the `web-` keys have their writer) and C§30.14 (the web-tool step is built).
+
+## C§33 Amendments from the S5a build (accounts at other providers, and the iCloud password on the panel)
+
+S5a is the first of the two steps of S5 (GATEWAY-DESIGN §20.6, decisions 168 to 191; GATEWAY-SECURITY.md SEC-153 to SEC-168; the owner's steps are DEPLOY.md section 33). It is built on S4 (`ecf4664`). On the owner panel the owner adds a **provider account**: mail (IMAP and SMTP), calendars (CalDAV) and contacts (CardDAV) at any provider that takes a password on the standard secure ports, or a further Apple Account. The panel can also hold iCloud's app-specific password. **Schema v6 is unchanged, no Durable Object method is added, and there is no new variable, binding or deployment secret**; a stored password needs the existing `LINKED_TOKEN_KEY`. New: a `providers` section of the settings document, sealed rows `acct:<id>:<12 hex>`, one Config per account, a login object in the egress, and the panel pages. No connector is added: the generic `imap`, `caldav` and `carddav` connectors, registered since D4c, now have accounts.
+
+### C§33.1 What a provider account is to a client
+
+A provider account is **an account like any other**. It appears in `accounts_list` and `account_info` with an id, a label, one tag (`personal` or `work`), its address and, per category, the connector, access, capabilities and status. The same tools serve it: account and tag selectors, fan-out searches, ids (`m2.<account>.…`, `k2.<account>.…`, `c2.<account>.…`), idempotency keys, paging cursors, daily limits, send allowlist, draft-only, protected folders and contacts, backups and the mail filter. **No tool is added, and no name, description or schema changes.** Claude is **not told the servers or the user names** (decision 175).
+
+With no provider account and no iCloud password on the panel, `tools/list`, the server instructions and every request to iCloud are byte for byte what they were, with two intended exceptions: (1) the STARTTLS call of iCloud's outgoing mail passes no option any more (SEC-154); (2) **a daily limit set on the Policy page is now counted once for all accounts**, which moves it in `account_info` (C§33.4) whether or not a provider account exists. A deployment's `LIMIT_*_PER_DAY` variables are per account and do not move. With a provider account, `accounts_list` and `account_info` gain its rows, and the tools of a category are listed when such an account has that category, also where iCloud's own family is switched off.
+
+A new account starts with everything the owner ticked switched on, and sends become drafts until recipients are listed (decision 173). An account's own send list only narrows the global one, and `OUTBOUND_ALLOWLIST` limits both. An account follows the mail filter settings for all accounts until it is given its own entry, and only then takes its own rules (C§31). A switched-off account is not offered: a tool call that names it answers `invalid_input` with `unknown_account`, not `disabled`.
+
+### C§33.2 What a provider's server may lack, and the plain answers
+
+| What is missing | Answer |
+|---|---|
+| no `AUTH=PLAIN` at IMAP | `unsupported{auth_plain_missing}`; `LOGIN` is never tried |
+| no `PLAIN` sign-in at SMTP | `upstream_unavailable{auth_unavailable}`; nothing is sent |
+| no STARTTLS on port 587 | `upstream_unavailable{starttls_missing}`; nothing is sent to it |
+| neither `MOVE` nor `UIDPLUS` | `unsupported{move_unavailable}`; nothing is changed |
+| no folder for a role | `unsupported{folder_role_missing}`; the owner can choose a folder on the account's page |
+| no entity tag for an event or card | the change is refused (`upstream_unavailable{etag_missing}`); nothing is ever overwritten without one |
+| a card that is not vCard 3.0 | readable, but not changeable (`unsupported{vcard_invalid}`) |
+
+**Folder roles** at the generic IMAP connector are found by the server's special-use flags, then by the usual names as before, then by a wider table read on the whole name and then on the last part of the path (`Sent Items`, `Sent Mail`, `Gesendet`, `Spam`, `Junk E-mail`, `Deleted Items`, `Papierkorb`, `Entwürfe`, `Archives` and others, `INBOX.Sent` included). A folder named like Drafts or Sent is a protected destination even when another folder holds that role. Mailboxes flagged `\All`, `\Flagged` or `\Important` are views and are marked as search folders, so a folder rule of the mail filter hides what is listed from them; iCloud's connector marks them the same way but never uses the wider names. An event or card whose name on the server does not end in `.ics` or `.vcf` is not listed. When the owner says the server saves sent mail itself, Pyramid saves no second copy and reports `sentCopySaved: true`.
+
+**Calendar result texts** of an account that is not an Apple Account name no Apple program ("your calendar app") and promise no email: whether attendees or the organizer are told "depends on the calendar server of this account". The write results and single-event notes of a further Apple Account read as iCloud’s do (a listing that holds events of any account other than `icloud` says "your calendar app").
+
+**Shared calendars.** At a provider account, a calendar is shared (and so read-only until the owner lists it on the account's page) when the server's sharing signs say so or when its `{DAV:}owner` is another principal.
+
+### C§33.3 Statuses, errors and hints
+
+A binding of a provider account has the status (first match): `config_problem` (no usable `LINKED_TOKEN_KEY`), `password_missing` (no stored password under the account's name), `circuit_open` (its own breaker, after three refused passwords), `password_rejected` (the last sign-in was refused), else `ok`. A status that is not `ok` carries a fixed `hint` naming the owner page, never a server or user name; `account_info` adds the hint to the account's row. iCloud reads `password_missing` when its password was stored on the panel and cannot be found.
+
+A call that cannot open the stored password answers `disabled{account_password_missing}` **before anything is contacted**, with the hint "The password of this account is missing or can no longer be read. The owner must type it again on the owner page (Accounts)." It never falls back to another password. The error texts speak of iCloud; for a provider account, `upstream_unavailable`, `upstream_auth_failed` and `circuit_open` get the fixed hint "This is about another account than iCloud. The owner can check it on the owner page (Accounts)." For iCloud with a panel password, `upstream_auth_failed` and `circuit_open` get "The owner can replace the password on the owner page (Accounts, iCloud)." An error with a hint of its own keeps it.
+
+### C§33.4 `account_info`: limits and shared calendars
+
+A limit on **all accounts** (the Policy page) is now one counter for all of them together; each account's own counter still records its calls. **`account_info` shows such a limit under `limits.global`, not under each account**, with its use in `usageToday.global`; in the `global` row, an action it does not limit reads `null` in both (not 0). A limit on one account stays under that account's row. As before, `global` rows are shown only to a grant that sees everything. A newly counted shared counter starts at zero on the day it is first used.
+
+`writableSharedCalendars` also lists, for each provider account whose calendar the grant sees, the calendars the owner allowed on that account's page.
+
+### C§33.5 The owner panel and the settings
+
+The pages are `GET /owner/provider-account` (`?new=1`, `?new=1&choice=<key>`, `?id=<account>`) and `POST /owner/provider-account/check`, plus a new section on the iCloud page. Every change goes through the plan, check page and apply routes of C§29.5, as the forms `provider-put`, `provider-remove`, `provider-shared`, `icloud-password` and `icloud-password-back`, and the account forms `account-switches`, `account-rename` and `account-remove`; the own-list and limit forms work for these accounts too. The planner's edits are `provider.put`, `provider.update`, `provider.remove` and `icloud.password`. New problem codes: `provider_invalid`, `provider_unknown`, `provider_duplicate`, `provider_account_dropped`, `provider_password_required`, `provider_password_invalid` and `sealing_key_missing` (any change that carries a secret, also an app's client secret or a web tool's key, while `LINKED_TOKEN_KEY` is missing or weak). The passkey rule is SEC-167.
+
+The section is `providers` = `{minReader: 1, items: {accounts: {<id>: definition}, icloudPassword: {ref} | null}}`, at most 96 KiB and 16 accounts; a password is never in it (GATEWAY-DESIGN §20.6).
+
+### C§33.6 Proof
+
+`test/unit/core/{provider-endpoints,owner-host,secrets,egress,egress-redirect-hook}.test.ts`, `test/unit/settings/{provider-doc,provider-plan,plan-property}.test.ts`, `test/unit/gateway/{provider-mail,provider-dav,sessions,quotas}.test.ts`, `test/unit/gateway/mail-filter/provider-accounts.test.ts`, `test/unit/auth/{provider-form,provider-pages,provider-check,owner-provider}.test.ts`, `test/security/provider-leak.test.ts`, `test/e2e/provider-accounts.test.ts`, the scan rules, the owner browser check and the rollback rehearsal. With no `providers` section the recorded calls of the equivalence harness are unchanged.
+
+**The rehearsal** (`test/e2e/rollback-rehearsal.sh`) pairs S4 (`ecf4664`) with S5a on one persisted store; `REHEARSAL_STACKED=40dfa6b` runs the same six steps with F1 in S4's place, and `deploy:checked` runs only the S4 pairing. (1) The previous version stores its own data (S4: two web tools, a sealed key, a mail filter; F1: the filter). (2) S5a opens that store: tools, instructions, account list, mail read, revision, secrets and schema are identical. (3) S5a stores a provider account, the panel's iCloud password, a shared drafts limit (charged) and a filter entry; the fake servers accept only the right password. (4) Rollback: tools, instructions, accounts and filtered mail match the baseline, the provider account is refused, iCloud uses the deployment secret, the panel pages load, sealed values and counters are unchanged. (5) The old version edits a setting: the `providers` section stays byte-identical, undoing that edit counts as widening, "forget unused secrets" deletes nothing. (6) S5a again: the account and both passwords work and the counters continue.
+
+**The integration suite** (`test:integration`, not part of the checked deploy) runs provider accounts through the generic connectors against the local Dovecot, SMTP sink and Radicale, and passes in full. What it showed about real servers: Radicale answers both `.well-known` paths with a redirect to `/`, and the generic connectors follow it; `/` names the signed-in principal but has an empty owner, while the principal and the collections name it; Dovecot advertises SPECIAL-USE after sign-in, but none of the test folders is flagged, so against a real server folder roles were proven by name only.
+
+**Proof results: see the commit message.** Every server in every test is a fake or a local one: **no real provider has been contacted by the build or its tests**, Cloudflare's sockets and certificate checks cannot be tested locally, and no run has shown that iCloud accepts the changed STARTTLS call.
+
+### C§33.7 Limits
+
+Each is real in the code as built.
+
+- **A message that sits in several folders is hidden by a folder rule only in the folder named.** Fastmail's labels mode is one such case. Sender and subject rules and categories are not affected. Gmail and Outlook hosts are refused for password accounts for this reason (SEC-153).
+- **A combined folder that carries no flag** (a virtual "All mail" without `\All`) is not recognised as a view: a message hidden because of its folder can be seen there.
+- **A provider's own aliases are not recognised as one mailbox** (two host names of one server, two sign-in names), the owner's own Apple Account under another sign-in name included. Such a second account has its own filter settings and switches.
+- **The duplicate of the owner's own iCloud account is checked only when saving.**
+- **A calendar counts as shared only if the server reports an owner or a sharing sign.**
+- **A server that reports `/` as the calendar or contacts home** leaves only its own permissions between users.
+- **The mail filter keeps settings of their own for at most 33 accounts,** fewer than can exist (iCloud, 32 sign-in accounts, 16 provider accounts); the settings for all accounts still apply to the rest.
+- **An unreadable `providers` section, or a settings store that does not answer, makes iCloud use the deployment secret again,** and provider accounts disappear.
+- **On the day of the deploy the shared counter starts at zero,** so a limit on all accounts can be exceeded once.
+- **Private addresses, names that resolve to them, port 25 and certificates are checked only by Cloudflare's platform** and cannot be proven locally.
+- **The shape check of the iCloud password only warns.**
+- **The hidden change code on the confirm page is derived partly from the typed password.**
+- **The listing note still names Apple Calendar** when an account that is not an Apple Account contributes only skipped events.
+- **The `calendar_respond` description says the organizer is notified** for every account; only the result text says it depends on the server.
+- **The CardDAV card index is keyed by account id and collection path** and is not cleared by a change of server or user; old card data could show only if path and entity tag both matched.
+- **A second iCloud account declared in the config file** (not on the panel) would use iCloud's own password for calendars and contacts. No such account is declared on the live deployment.
+- **One password per account** for all its services; a provider with different passwords for mail and calendar needs two accounts. One address book per account.
+- **A search over more than 8 mail accounts still asks to narrow.**
+- **Every provider learns the gateway's domain** (in the SMTP greeting, and from headers Cloudflare adds to calendar and contacts requests).
+- **Not in this step:** other OAuth providers, JMAP, POP3, Exchange, other ports, client or private certificates, automatic lookup of server names, sending from an alias, a mail filter for calendars or contacts, settings download and restore (S5b).
+
+### C§33.8 Decisions, what exists after, rollback
+
+**Decisions.** Appendix A decisions 168 to 191 (D§20.6); the new requirements are SEC-153 to SEC-168. **Exists after S5a:** everything above. **Next** is S5b (settings download and restore; the remaining iCloud settings move from the config file to the panel). **Rollback** is one step: to S4 (`ecf4664`) if S4 went live first, else to F1 (`40dfa6b`), and S4's web tools go with it. Either older version ignores the `providers` section on read, keeps it and the `acct:` passwords word for word on every edit, and neither lists nor deletes them; an undo that would remove the section is judged widening. **Provider accounts disappear from Claude, which only narrows what Claude can do, and iCloud uses the deployment secret `APPLE_APP_PASSWORD` again** (none set: iCloud is off). Two hazards are in DEPLOY.md section 33: an account id reused while rolled back drops the provider account after rolling forward, and an old app-specific password revoked at Apple stops iCloud while rolled back.
+
+### C§33.9 Corrections to the sections above
+
+Dated pointers sit where a statement became untrue: C§24.2 (the generic `carddav` connector has accounts), C§26.5 (a shared cap is counted once), C§32.7 (the cause of the CalDAV and CardDAV integration failures is repaired) and C§32.9 (the next step). C§13's and C§16's generic connector settings are what a panel account is turned into; a panel account is not written in the config file.
 
 ## Appendix: the paper tests, and what is still open
 

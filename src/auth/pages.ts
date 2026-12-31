@@ -26,7 +26,16 @@ export type {
   // S4: web tools.
   WebArgRowView, WebKeyState, WebPlanPreview, WebTestResultView, WebTestView, WebToolEditView, WebToolFormView, WebToolRowView,
   WebToolsPageView,
+  // S5a: accounts at other providers and the iCloud password.
+  ICloudPasswordView, ProviderAccountSummaryView, ProviderAccountView, ProviderCheckView, ProviderChoiceKey, ProviderFormView,
+  ProviderManageView, ProviderPageView, ProviderPlanPreview, ProviderServerView, ProviderServiceCheckView, ProviderServiceName,
+  ProviderSwitchesView,
 } from './pages/types';
+export {
+  CHECK_LEAD, CHECK_NO_PASSWORD_TEXT, COMBINED_FOLDER_TEXT, PASSWORD_KEEP_HINT, PROVIDER_LEAD, PROVIDER_OFF_TEXT, PROVIDER_PORTS_TEXT,
+  PROVIDER_REFUSED_TEXT, PROVIDER_UNAVAILABLE_TEXT, REMOVE_PROVIDER_TEXT, SERVICE_LABEL, passwordStateLine, providerAccountPage,
+  providerPlanSection, providerSwitchFields, providerSwitchesSummary,
+} from './pages/provider-account';
 export {
   NO_WEB_TOOLS_TEXT, WEB_TOOLS_FAIL_CLOSED_TEXT, WEB_TOOLS_LEAD, WEB_TOOLS_OFF_TEXT, WEB_TOOLS_UNAVAILABLE_TEXT, changeToolWarning,
   freeTextWarning, webPlanSection, webToolEditPage, webToolsPage,
@@ -42,18 +51,20 @@ export {
   NOT_CONNECTED_TEXT, NO_FILTER_TEXT,
   NO_MAIL_ACCOUNT_TEXT, NO_RULES_TEXT, PRIVACY_STATEMENT, RULE_FIELD_HELP, RULE_KIND_HELP, SWITCHED_OFF_TEXT, TEST_LEAD, UNAVAILABLE_TEXT,
   UNREADABLE_TEXT, USES_DEFAULTS_TEXT, mailFilterPage, ruleParts, ruleSentence, ruleWarning,
+  PROVIDER_FOLDER_TEXT, unfilteredProvidersWarning,
   LIMITS_SUMMARY, SWITCHED_OFF_CHANGE_TEXT, SWITCHED_OFF_REPAIR_TEXT, SWITCHED_OFF_STATE_TEXTS, USES_DEFAULTS_SHOWN_TEXT, WITHHELD_HEADING,
   gmailArchiveWarning,
 } from './pages/mail-filter';
 export {
   ACCOUNTS_LIST_UNAVAILABLE_TEXT, ALLOWS_MORE_TEXT, CARRIES_WRITE_TEXT, LINKING_PAUSED_NOTE, MISSING_SCOPE_TEXT, NO_ACCOUNTS_TEXT,
-  NOT_SIGNED_IN_TEXT, PANEL_OFF_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
+  NOT_SIGNED_IN_TEXT, PANEL_OFF_TEXT, PASSWORD_LEFTOVERS_TEXT, PROVIDER_DROPPED_TEXT, SHARED_LIMITS_TEXT, REMOVED_MAIL_NOTE, REMOVED_MAIL_TRASH_CONFIRM, REMOVED_MAIL_UNAVAILABLE_TEXT, SIGN_IN_AGAIN_TEXT,
   accountsPage, signInHref, switchesSummary,
 } from './pages/accounts';
 export {
   APPS_UNAVAILABLE_TEXT, NO_APPS_TEXT, SECRETS_FORGET_CONFIRM, SECRET_WRITE_ONLY_TEXT, appsPage,
 } from './pages/apps';
 export {
+  ICLOUD_BACK_NONE_TEXT, ICLOUD_PASSWORD_LEAD, ICLOUD_PASSWORD_WARNING, ICLOUD_SOURCE_TEXT, OTHER_PROVIDER_TEXT,
   ACCOUNT_UNAVAILABLE_TEXT, GOOGLE_WITHDRAW_TEXT, ICLOUD_RESTRICT_TEXT, MICROSOFT_WITHDRAW_TEXT, NEW_ACCOUNT_DRAFTS_TEXT, WRITE_OFF_TEXT,
   accountEditPage, countsText, removeCleanupPage,
 } from './pages/account-edit';
@@ -62,7 +73,7 @@ export {
 } from './pages/policy';
 export {
   CHANGES_EMPTY_TEXT, CHANGES_UNAVAILABLE_TEXT, DIFF_UNAVAILABLE_TEXT, NARROW_TEXT, SECRET_AGAIN_TEXT, WIDEN_TEXT, changesPage, planPage,
-  planRefusedPage, PREVIEW_UNAVAILABLE_TEXT,
+  planRefusedPage, PREVIEW_UNAVAILABLE_TEXT, PASSWORD_AGAIN_TEXT, PASSWORD_REMOVAL_TEXT,
 } from './pages/changes';
 export {
   ACTIVITY_EMPTY_TEXT, ACTIVITY_NO_MATCH_HERE_TEXT, ACTIVITY_NO_MATCH_TEXT, ACTIVITY_NO_OLDER_TEXT, ACTIVITY_SCAN_ROWS, ACTIVITY_UNAVAILABLE_TEXT,

@@ -191,6 +191,12 @@ beforeAll(() => {
   (`discoverHome`) yields `origin: 'https://caldav.icloud.com'`, `homePath: '/owner%40example.com/'`, and CardDAV's `collectionPath: '/owner%40example.com/contacts/'`.
   Use the seeded collection paths from `ep.dav` (`calendarPath`, `scratchCalendarPath`, `addressbookPath`) or discover them.
   `createIntegrationContext({ dav: { username, password } })` swaps the Basic credentials (e.g. to assert 401 handling).
+* **An account at another provider (S5a).** `createProviderContext()` stores a `providers` section for the local Radicale
+  (pretend host `dav.example.net`), seals its password and returns that account's `deps`, so the **generic** `caldav` and `carddav`
+  connectors run; with `{ mail: true }` the account is a mail account on Dovecot and the SMTP sink, so the generic `imap` connector
+  runs (folder roles by name). The iCloud presets must keep refusing Radicale (`route_refused`). Observed from Radicale:
+  `/.well-known/caldav` and `/.well-known/carddav` answer `301 Location: /` to any method, with or without credentials; `/` names
+  the `current-user-principal` but has an empty `{DAV:}owner`; the principal and the collections name it as their owner.
 * **TLS trust.** The adapter trusts only the harness CA (`ep.tls.caPath`, passed as `ca` to `tls.connect`; SNI/identity name `localhost`,
   which is in the certificate's SANs together with `127.0.0.1`, `::1`, `imap.mail.me.com`, `smtp.mail.me.com`). Verification is never
   disabled (`insecureLocalTls` exists only for debugging). The adapter throws synchronously for any **non-loopback** host, and

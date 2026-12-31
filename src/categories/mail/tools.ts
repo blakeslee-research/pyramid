@@ -15,7 +15,8 @@
 // its own session against a listing taken in the call (fresh for a write); an exact name never gets a role reading.
 //
 // The account is the call's target binding (`call.target`): its connector says which entry serves it (mailGroupOf in entry.ts:
-// icloud-mail → the iCloud entry through `call.entry('mail')`; graph-mail and gmail-mail → THAT account's REST entry
+// icloud-mail → the iCloud entry through `call.entry('mail')`; an account at another provider (S5a) → an IMAP entry of its own
+// over that account's Config, providerEntry below; graph-mail and gmail-mail → THAT account's REST entry
 // through `call.restEntry(group, target)`, one per account, so any number of Google and Microsoft accounts work, for reads
 // and writes, since Run 2 S2). Both are also the seam of the unit tests' fake entries. Whether a write tool may act in an
 // account is the core's decision (resolveCall: the binding's op after its switches, policy and the deployment's
@@ -27,16 +28,18 @@
 import type { z } from 'zod';
 import type { Family } from '../../core/config';
 import { BridgeError } from '../../core/errors';
+import type { ServiceContext } from '../../core/context';
 import type {
   ComposeRequest, MailFolder, MailRemoval, MailSearchQuery, MailService, MailUpdateRequest, MailUpdateResult, ReadMailService, SendResult,
 } from '../../core/services';
+import { isProviderBinding } from '../../gateway/accounts';
 import type { AnyToolSpec, FanoutSpec, SingleSpec, ToolCall } from '../../gateway/tools';
 import { unpackMailboxLocal } from '../../protocols/imap/local-id';
 import type { BridgeAnnotations } from '../../mcp/server';
 import {
   Compose, ComposeSend, MailGetAttachmentInput, MailGetInput, MailListFoldersInput, MailSearchInput, MailUpdateInput, normEmail,
 } from '../../mcp/schemas';
-import { mailGroupOf, type ListFoldersOpts, type MailSearchQueryEx, type MailUpdateRequestEx } from './entry';
+import { createIcloudMailEntry, mailGroupOf, type ListFoldersOpts, type MailSearchQueryEx, type MailUpdateRequestEx } from './entry';
 import { MAIL_FOLDER_ROLES, type MailFolderRole } from './dto';
 import type { MailFolderRef } from './ops/folders';
 
@@ -74,25 +77,48 @@ function labelOf(call: ToolCall): string {
   return call.target?.label ?? DEFAULT_LABEL;
 }
 
-/** The account the iCloud entry serves: the iCloud session is pinned to it (a second iCloud mail account is not supported). */
+/** The account the request's own iCloud entry (`call.entry('mail')`) serves. */
 const ICLOUD_ACCOUNT = 'icloud';
 
 /**
  * The entry group of the call's target binding. No binding (never on the live path): the iCloud entry, today's. An iCloud
- * mail binding of another account than `icloud` (a declared second iCloud account) is a bare `disabled`, before anything
- * else: the iCloud entry would otherwise act in the `icloud` mailbox. Google and Microsoft accounts each have their own entry.
+ * mail binding of another account than `icloud` that is no provider account of the panel (a second iCloud account declared in
+ * the config file) is a bare `disabled`, before anything else: the iCloud entry would otherwise act in the `icloud` mailbox.
+ * Google and Microsoft accounts, and (S5a) every provider account, each have their own entry.
  */
 function groupOf(call: ToolCall): 'mail' | 'graph' | 'gmail' {
   if (call.target === null) return 'mail';
   const group = mailGroupOf(call.target.binding.connector);
-  if (group === 'mail' && call.target.account !== ICLOUD_ACCOUNT) throw new BridgeError('disabled');
+  if (group === 'mail' && call.target.account !== ICLOUD_ACCOUNT && !isProviderBinding(call.target)) throw new BridgeError('disabled');
   return group;
+}
+
+/** The entries of provider accounts, once per account and source context (building one does no I/O). */
+const PROVIDER_ENTRIES = new WeakMap<ServiceContext, Map<string, MailService>>();
+
+/** S5a: the entry of an account at another provider: the IMAP entry over that account's own Config, login and policy, in the
+ *  call's (or this source's) context, whose `notes` the mail filter writes to as for every account. */
+function providerEntry(call: ToolCall, account: string): MailService {
+  let per = PROVIDER_ENTRIES.get(call.sctx);
+  if (per === undefined) {
+    per = new Map();
+    PROVIDER_ENTRIES.set(call.sctx, per);
+  }
+  let e = per.get(account);
+  if (e === undefined) {
+    e = createIcloudMailEntry(call.deps, call.sctx, account);
+    per.set(account, e);
+  }
+  return e;
 }
 
 /** The target account's entry (reads and writes; a REST account's is its own). */
 function entryOf(call: ToolCall): MailService {
   const group = groupOf(call);
-  if (group === 'mail') return call.entry('mail');
+  if (group === 'mail') {
+    const account = call.target?.account ?? ICLOUD_ACCOUNT;
+    return account === ICLOUD_ACCOUNT ? call.entry('mail') : providerEntry(call, account);
+  }
   return call.restEntry(group, call.target!);
 }
 
@@ -198,15 +224,15 @@ export function explainRemove(r: MailUpdateResult, label: string): MailUpdateRes
 }
 
 /** Every mail read family: a read tool is listed and callable while ANY of them is effective (fail closed AND with the op until P8). */
-const READ_FAMILIES: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read'];
+const READ_FAMILIES: readonly Family[] = ['mail.read', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
 /**
- * The write and send tools' families (Run 2 S2): iCloud's own, or a Google or Microsoft provider's. Each is only the
+ * The write and send tools' families (Run 2 S2): iCloud's own, or a Google, Microsoft or (S5a) other provider's. Each is only the
  * tool-level half; whether an account may write or send is its binding's op (src/gateway/accounts.ts visibleBindings:
  * the switch, the connector, the policy, the provider family AND the deployment's CAP_MAIL_WRITE / CAP_MAIL_SEND). With
  * an empty settings document the provider families are off, so the listing is exactly what it was.
  */
-const WRITE_FAMILIES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read'];
-const SEND_FAMILIES: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read'];
+const WRITE_FAMILIES: readonly Family[] = ['mail.write', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
+const SEND_FAMILIES: readonly Family[] = ['mail.send', 'm365.mail.read', 'gmail.mail.read', 'other.mail.read'];
 
 type ListFoldersInput = z.output<typeof MailListFoldersInput>;
 type SearchInput = z.output<typeof MailSearchInput>;

@@ -1,5 +1,7 @@
 // CardDAV round-trip against a real server (Radicale) through the unmodified ContactsService (DESIGN §10.4).
 // Opt-in: `pnpm test:integration` with the harness servers running (test/integration/README.md). Node only.
+// S5a: Radicale is an account at another provider here, so the GENERIC carddav connector runs (wide routes, .well-known, the
+// account's login).
 //
 // Covers: discovery of the address book, the ETag listing + multiget index sync, local search, `get` reading the card
 // itself, create (server-generated UID, bridge marker), contact-point protection on a card the bridge did not create,
@@ -13,15 +15,18 @@ import { createContactsEntry as createContactsService } from '../../src/categori
 import { VCardDoc } from '../../src/protocols/vcard/vcard';
 import { readCard } from '../../src/protocols/vcard/vcard-map';
 import type { DavClient } from '../../src/protocols/dav/client';
-import { discoverHome as discoverFrozen, type DavHome } from '../oracle/dav-discovery-head'; // D6c: the discovery module is deleted; its frozen copy serves this test
 import { APPLE_CARD, APPLE_UID } from '../fixtures/vcard/cards';
-import { createIntegrationContext, loadEndpoints, type Endpoints, type IntegrationContext } from './test-egress';
+import {
+  createIntegrationContext, createProviderContext, loadEndpoints, PROVIDER_ACCOUNT, PROVIDER_HOST, type Endpoints, type IntegrationContext,
+} from './test-egress';
 
 let ep: Endpoints;
 let ctx: IntegrationContext;
 let svc: ContactsService;
 let dav: DavClient;
-let home: DavHome;
+/** The account's address book, as books() answers it. */
+let home: { origin: string; collectionPath: string };
+let books: Awaited<ReturnType<ReturnType<typeof createContactsService>['books']>>;
 /** Bodies of every PUT the product sent, captured below the egress (after its validation). */
 const putBodies: string[] = [];
 const created: string[] = [];
@@ -44,19 +49,20 @@ const rawLines = (t: string): string[] => VCardDoc.parse(t).lines.map((l) => l.r
 
 beforeAll(async () => {
   ep = loadEndpoints();   // throws with instructions when the servers are not up
-  ctx = createIntegrationContext({
+  ctx = await createProviderContext({
     endpoints: ep,
     fetch: (input, init) => {
       if (init?.method === 'PUT' && typeof init.body === 'string') putBodies.push(init.body);
       return fetch(input, init);
     },
   });
-  svc = createContactsService(ctx.deps, ctx.sctx);
+  const entry = createContactsService(ctx.deps, ctx.sctx, PROVIDER_ACCOUNT);
+  svc = entry;
   dav = ctx.davClient('carddav');
-  home = await discoverFrozen(dav as unknown as Parameters<typeof discoverFrozen>[0], 'carddav', ctx.state); // the frozen discovery is typed against the frozen client class
-  expect(home.collectionPath).not.toBeNull();
+  books = await entry.books();
+  home = { origin: `https://${PROVIDER_HOST}`, collectionPath: books.find((b) => b.chosen)!.path };
   // An Apple-style card that the bridge did not create, written directly (not through the service).
-  const path = `${home.collectionPath!}itest-apple-${suffix}.vcf`;
+  const path = `${home.collectionPath}itest-apple-${suffix}.vcf`;
   await dav.put(home.origin + path, appleText, 'text/vcard; charset=utf-8', { ifNoneMatch: '*' });
   created.push(path);
 });
@@ -73,6 +79,11 @@ afterAll(async () => {
 });
 
 describe('CardDAV against Radicale', () => {
+  it('the iCloud preset still refuses a server with other path shapes: its routes are narrow', async () => {
+    const other = createIntegrationContext({ endpoints: ep });
+    await expect(createContactsService(other.deps, other.sctx).search({ limit: 1 })).rejects.toMatchObject({ code: 'internal', detail: { reason: 'route_refused' } });
+  });
+
   it('discovers the address book and finds the seeded and the Apple-style cards by local search', async () => {
     expect(home.collectionPath).toBe(ep.dav.addressbookPath);
     const all = await svc.search({ limit: 100 });

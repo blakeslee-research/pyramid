@@ -41,11 +41,14 @@
 // object literals only: no class, no module state, no accessor, nothing scheduled (connector rules C14 to C17).
 import { BridgeError, defineConnector } from '../../gateway/kit';
 import type { ConnectorHandles, ConnectorImpl, ContactsCapability, HttpResponse } from '../../gateway/contract';
-import type { CardBatchDto, CardCreatedDto, CardEtagDto, CardListingDto, ContactsConnector } from '../../categories/contacts/dto';
+import type {
+  CardBatchDto, CardBookListDto, CardCreatedDto, CardEtagDto, CardListingDto, ContactsConnector,
+} from '../../categories/contacts/dto';
 import { davText, etagFromHeader, ifMatchValue } from '../../protocols/dav/caldav';
 import { ETAG_BODY, isCardListed, LISTING_BODY, multigetBody, VCARD_CONTENT_TYPE } from '../../protocols/dav/carddav';
 import {
-  DAV_HOME_TTL_SEC, davHomeCacheKey, discoverHomeVia, multistatusCounted, withHomeVia, type DavHome, type DavPort, type DavPreset,
+  addressBooksVia, DAV_HOME_TTL_SEC, davHomeCacheKey, discoverHomeVia, isIcloudDavOrigin, multistatusCounted, withHomeVia, type DavHome,
+  type DavPort, type DavPreset,
 } from '../../protocols/dav/connector-io';
 import { isValidPath, pathFromHref, resolveResourcePath, splitAbsoluteHref } from '../../protocols/dav/href';
 import { getetagOf, propOk, type DavResponse } from '../../protocols/dav/multistatus';
@@ -129,6 +132,16 @@ function contactPath(at: DavHome, href: string): string | null {
   }
 }
 
+/** S5a: the address book the owner chose for this account (the binding's `book` setting), or null. */
+function chosenBookOf(settings: unknown): string | null {
+  if (typeof settings !== 'object' || settings === null) return null;
+  const { book } = settings as { readonly book?: unknown };
+  return typeof book === 'string' && book.length > 0 ? book : null;
+}
+
+/** S5a: the most address books a listing answers (the DTO's cap). */
+const MAX_BOOKS = 100;
+
 /** One connector instance over the handles of one binding in one tool call (no I/O here). */
 function createCarddav(h: ConnectorHandles<unknown>, preset: CarddavConnectorPreset): ContactsConnector {
   const key = davHomeCacheKey('carddav');
@@ -188,9 +201,22 @@ function createCarddav(h: ConnectorHandles<unknown>, preset: CarddavConnectorPre
     },
   };
 
+  /**
+   * S5a: the home with the owner's chosen address book in place of the discovered one. The choice is applied after the
+   * cache, so changing it needs no new discovery; it must be a collection strictly inside the home.
+   */
+  function withChosenBook(at: DavHome): DavHome {
+    const wanted = chosenBookOf(h.settings);
+    if (wanted === null) return at;
+    if (!isValidPath(wanted) || !wanted.endsWith('/') || !wanted.startsWith(at.homePath) || wanted === at.homePath) {
+      throw new BridgeError('not_found', { reason: 'addressbook_missing' });
+    }
+    return { origin: at.origin, principalPath: at.principalPath, homePath: at.homePath, collectionPath: wanted };
+  }
+
   /** The old CardDav.home(): the home by discovery (one cache read), with a non-null address book. */
   async function acquire(): Promise<DavHome> {
-    const at = await discoverHomeVia(port, davPreset());
+    const at = withChosenBook(await discoverHomeVia(port, davPreset()));
     collectionOf(at);
     return at;
   }
@@ -238,9 +264,24 @@ function createCarddav(h: ConnectorHandles<unknown>, preset: CarddavConnectorPre
   }
 
   async function listCards(): Promise<CardListingDto> {
-    const r = await withHomeVia(port, davPreset(), (at) => listAt(at));
-    held = r.home;
+    const r = await withHomeVia(port, davPreset(), (at) => listAt(withChosenBook(at)));
+    held = withChosenBook(r.home);
     return r.value;
+  }
+
+  /** S5a: the address books of the account's home, for the owner's connection check: which there are, and which one is
+   *  used (the chosen one, else the one discovery takes). One Depth-1 listing after the home; a repeated path is dropped. */
+  async function listBooks(): Promise<CardBookListDto> {
+    const at = await discoverHomeVia(port, davPreset());
+    const used = chosenBookOf(h.settings) ?? at.collectionPath;
+    const books: { path: string; name: string; chosen: boolean }[] = [];
+    const seen = new Set<string>();
+    for (const b of await addressBooksVia(port, davPreset(), at)) {
+      if (seen.has(b.path) || books.length >= MAX_BOOKS) continue;
+      seen.add(b.path);
+      books.push({ path: b.path, name: b.name, chosen: b.path === used });
+    }
+    return { books };
   }
 
   async function multiget(bookPath: string, paths: readonly string[]): Promise<CardBatchDto> {
@@ -320,15 +361,16 @@ function createCarddav(h: ConnectorHandles<unknown>, preset: CarddavConnectorPre
     return null;
   }
 
-  return Object.freeze({ book, listCards, multiget, snapshot, createCard, putCard, deleteCard });
+  return Object.freeze({ book, listCards, listBooks, multiget, snapshot, createCard, putCard, deleteCard });
 }
 
 /**
  * The generic connector's discovery preset: service 'carddav', the entry URL from the binding's `root` setting (an https URL
  * on its declared host, without a port, whose path passes the path rules; `https://host` alone stands for `https://host/`;
  * anything else answers null), and an origin rule admitting that host and the binding's `extraHosts` only, exactly as
- * spelled (`https://` and the host, no port). No binding uses the generic connector in this step (P8); the conformance
- * suite runs it.
+ * spelled (`https://` and the host, no port). S5a, the accounts at other providers: a root that is a host alone asks
+ * `/.well-known/carddav` first. A root on Apple's own host is read as the iCloud preset reads it (the
+ * panel refuses Apple's hosts for such an account; only the conformance suite binds one).
  */
 function rootSettingDavPreset(settings: unknown): DavPreset | null {
   if (typeof settings !== 'object' || settings === null) return null;
@@ -348,6 +390,7 @@ function rootSettingDavPreset(settings: unknown): DavPreset | null {
     service: 'carddav',
     rootUrl: at.origin + at.path,
     originOk: (origin: string): boolean => typeof origin === 'string' && origin.startsWith('https://') && hosts.includes(hostOf(origin)),
+    ...(at.path === '/' && !isIcloudDavOrigin('carddav', at.origin) ? { wellKnownPath: '/.well-known/carddav' } : {}),
   };
 }
 

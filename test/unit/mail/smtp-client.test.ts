@@ -406,3 +406,62 @@ describe('SmtpClient reply handling and error mapping', () => {
     expect(t.clientClosed).toBe(true);
   });
 });
+
+// =====================================================================================================================
+// S5a: a server with TLS from the start (port 465)
+
+describe('S5a: implicit TLS', () => {
+  /** The transport as the runtime's socket is when it was opened with TLS: there is nothing to upgrade. */
+  const secured = (t: ScriptedTransport): ByteTransport => ({ readable: t.readable, writable: t.writable, opened: t.opened, closed: t.closed, close: () => t.close() });
+  const over = (steps: ScriptStep[]): { t: ScriptedTransport; c: SmtpClient } => {
+    const t = new ScriptedTransport(steps);
+    return { t, c: new SmtpClient(secured(t), { stepTimeoutMs: 2000, ehloName: EHLO_NAME }) };
+  };
+  const GREETING: ScriptStep = { s: '220 smtp.example.org ready' };
+
+  it('greeting, one EHLO, AUTH PLAIN, one transaction, QUIT: STARTTLS is never spoken, though the server offers it', async () => {
+    const offer = [{ c: `EHLO ${EHLO_NAME}` }, { s: `250-smtp.example.org\r\n250-STARTTLS\r\n250-AUTH LOGIN PLAIN\r\n250 SIZE 28319744` }] as ScriptStep[];
+    const { t, c } = over([GREETING, ...offer, ...auth(), ...MAIL_TX(['friend@example.org']), { s: '250 queued' }, ...QUIT]);
+    expect(c.secure).toBe(false);
+    await c.start({ implicitTls: true });
+    expect(c.secure).toBe(true);
+    await c.authenticate(CRED);
+    await c.send({ from: 'owner@icloud.com', recipients: ['friend@example.org'] }, MESSAGE);
+    await c.quit();
+    t.assertDone();
+    expect(t.written()).not.toContain('STARTTLS');
+  });
+
+  it('a transport that could still be upgraded is a plaintext one: refused, and no credential is ever sent', async () => {
+    const t = new ScriptedTransport([GREETING, ...tlsEhlo()]);
+    const c = new SmtpClient(t, { stepTimeoutMs: 2000, ehloName: EHLO_NAME });
+    expect((await caught(c.start({ implicitTls: true }))).code).toBe('internal');
+    expect((await caught(c.authenticate(CRED))).code).toBe('internal');
+    expect(t.written()).not.toContain('AUTH');
+  });
+
+  it('without the option nothing changed: a server that offers no STARTTLS is refused before AUTH', async () => {
+    for (const o of [undefined, {}, { implicitTls: false }]) {
+      const { t, c } = over([GREETING, { c: `EHLO ${EHLO_NAME}` }, { s: '250-smtp.example.org\r\n250 AUTH PLAIN' }]);
+      expect((await caught(o === undefined ? c.start() : c.start(o))).detail).toEqual({ reason: 'starttls_missing' });
+      expect(t.written()).not.toContain('AUTH');
+    }
+  });
+
+  it('no AUTH PLAIN: auth_unavailable and nothing sent (LOGIN and CRAM-MD5 are never used); a refused password: upstream_auth_failed', async () => {
+    const none = over([GREETING, { c: `EHLO ${EHLO_NAME}` }, { s: '250-smtp.example.org\r\n250 AUTH LOGIN CRAM-MD5 XOAUTH2' }]);
+    await none.c.start({ implicitTls: true });
+    expect(await caught(none.c.authenticate(CRED))).toMatchObject({ code: 'upstream_unavailable', detail: { reason: 'auth_unavailable' } });
+    expect(none.t.written()).not.toContain('AUTH');
+    const wrong = over([GREETING, ...tlsEhlo(), ...auth('535 5.7.8 rejected')]);
+    await wrong.c.start({ implicitTls: true });
+    const e = await caught(wrong.c.authenticate(CRED));
+    expect(e.code).toBe('upstream_auth_failed');
+    assertNoCanary(e);
+  });
+
+  it('a greeting that is not 220, and a connection that ends, fail closed', async () => {
+    expect(await caught(over([{ s: '554 no' }]).c.start({ implicitTls: true }))).toMatchObject({ detail: { reason: 'greeting_rejected' } });
+    expect((await caught(over([{ close: true }]).c.start({ implicitTls: true }))).code).toBe('upstream_unavailable');
+  });
+});

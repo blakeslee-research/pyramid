@@ -453,7 +453,7 @@ describe('the spec and the wiring are refused before any I/O', () => {
       nothingHappened(w);
     }
     expect([...CONTACTS_CAPABILITIES]).toContain('contacts.provenance.marker');
-    expect(Object.keys(CONTACTS_CONNECTOR_METHODS).sort()).toEqual(['book', 'createCard', 'deleteCard', 'listCards', 'multiget', 'putCard', 'snapshot']);
+    expect(Object.keys(CONTACTS_CONNECTOR_METHODS).sort()).toEqual(['book', 'createCard', 'deleteCard', 'listBooks', 'listCards', 'multiget', 'putCard', 'snapshot']);
   });
 
   it('a connector whose create throws: the bare internal error and one connector_error line; the handles are ended', async () => {

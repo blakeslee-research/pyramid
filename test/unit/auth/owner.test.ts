@@ -50,7 +50,7 @@ const PAGES = {
   security: '/owner/security',
 } as const;
 /** Every GET page but /owner, plus the account editor and the web tool editor (which take a query). */
-const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.tools, PAGES['web-tools'], PAGES['mail-filter'], PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1', '/owner/web-tool?new=1'] as const;
+const NEW_PAGES = [PAGES.accounts, PAGES.apps, PAGES.policy, PAGES.tools, PAGES['web-tools'], PAGES['mail-filter'], PAGES.changes, PAGES.activity, PAGES.security, '/owner/account?new=1', '/owner/web-tool?new=1', '/owner/provider-account?new=1'] as const;
 
 async function enrolled(h: Harness = harness()): Promise<{ h: Harness; b: Browser; auth: ReturnType<typeof newAuthenticator> }> {
   const b = new Browser(h);
@@ -1862,8 +1862,8 @@ describe('S2 fix pass: the owner panel', () => {
   it('A-6: a change the readable lines cannot show (an unknown section) is said above the confirm button', async () => {
     const t = await enrolled();
     expect((await applyFrom(t, PAGES.policy, capSend('5'))).status).toBe(303);   // rev 1
-    // S4: `web` became a known section, so the still-unknown S5 name `providers` stands in for "a section this code does not know".
-    await rewriteHead(t.h, (doc) => { (doc.sections as Record<string, unknown>).providers = { minReader: 2, items: { future: true } }; });   // rev 2
+    // S5a: `providers` became a known section (as `web` did in S4), so a name no step uses stands in for "a section this code does not know".
+    await rewriteHead(t.h, (doc) => { (doc.sections as Record<string, unknown>).laterStep = { minReader: 2, items: { future: true } }; });   // rev 2
     const p = await planChange(t.b, PAGES.changes, { edit: 'undo', rev: '2' });
     expect(p.res.status).toBe(200);
     expect(p.html).toMatch(/<p class="warn" id="plan-unlisted" data-unlisted="1">This also changes 1 other setting that is not listed here\./);

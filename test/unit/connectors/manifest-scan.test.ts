@@ -89,12 +89,10 @@ describe('the manifest files pass the connector rules as they stand', () => {
       expect(rest.slice(open + 1, close).trim().startsWith('{'), file).toBe(true);
       expect(rest.slice(open + 1, close).trim().endsWith('}'), file).toBe(true);
 
-      // Imports: zod, gateway/kit, and the base connector's manifest for a preset; nothing else, no type-only import needed.
+      // Imports: zod and gateway/kit; nothing else, no type-only import needed. (Until S5a the two DAV presets also imported
+      // their base's manifest to share its route list; they now declare iCloud's narrower routes themselves.)
       const specs = moduleRefsOf(stripSource(src!)).map((r) => r.spec);
-      // Only the two DAV presets import their base (to share its route list); icloud-mail has no routes to share.
-      const base = (CONNECTOR_BASES as Readonly<Record<string, string | undefined>>)[id];
-      const sharesRoutes = id === 'icloud-calendar' || id === 'icloud-contacts';
-      expect(specs, file).toEqual(sharesRoutes ? ['zod', '../../gateway/kit', `../${base!}/manifest`] : ['zod', '../../gateway/kit']);
+      expect(specs, file).toEqual(['zod', '../../gateway/kit']);
     }
   });
 });

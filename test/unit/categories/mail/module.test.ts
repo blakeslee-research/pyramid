@@ -236,7 +236,7 @@ describe('mail category: its importers outside the category, and what of it the 
       // D6b stage 1: the facade body moved into the category (entry.ts, which now imports the operations from inside it);
       // the entry is imported by the tool layer and by the facade's re-export shim, the tool specs by the tool layer and
       // by the old tool module's helper re-export.
-      'src/categories/calendar/entry': ['src/gateway/tools.ts'], // D6c: the facade shim src/calendar/service.ts is deleted,
+      'src/categories/calendar/entry': ['src/gateway/provider-check.ts', 'src/gateway/tools.ts'], // S5a: + the owner's connection check // D6c: the facade shim src/calendar/service.ts is deleted,
       'src/categories/calendar/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); D6c: src/mcp/tools/calendar.ts is deleted; S3: + tool-catalog.ts (the built-in tools' catalogue for the Tools page and the presets)
       // D4c-contacts: the same for the contacts category (the contacts call entry validates connector errors with the data
       // model; the registry and the CardDAV connector's code use its types only), the module (the contacts call entry, which
@@ -246,7 +246,7 @@ describe('mail category: its importers outside the category, and what of it the 
       'src/categories/contacts/inspect': ['src/gateway/inspect.ts'],
       'src/categories/contacts/module': ['src/gateway/contacts-call.ts', 'src/gateway/registry.ts'],
       // D6b stage 1: as for calendar (the old contacts tool module re-exports nothing of the specs).
-      'src/categories/contacts/entry': ['src/gateway/tools.ts'], // D6c: the facade shim src/contacts/service.ts is deleted,
+      'src/categories/contacts/entry': ['src/gateway/provider-check.ts', 'src/gateway/tools.ts'], // S5a: + the owner's connection check // D6c: the facade shim src/contacts/service.ts is deleted,
       'src/categories/contacts/tools': ['src/gateway/tool-catalog.ts', 'src/gateway/tools.ts', 'src/mcp/server.ts'], // D6b stage 2: + server.ts (the composed instructions); S3: + tool-catalog.ts (as for calendar)
       // The data model: the call context validates connector errors with it; the registry and the three mail connectors'
       // code (IMAP, Graph, Gmail) use its types only, and so do the four files of the mail filter's core that judge or
