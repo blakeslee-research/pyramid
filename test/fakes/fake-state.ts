@@ -554,6 +554,11 @@ export class FakeState implements BridgeStateApi {
       this.advanceEpoch();
       return { ok: true, replaced };
     }
+    const sessionHash = (input as { sessionHash?: unknown }).sessionHash;
+    if (sessionHash !== undefined) {
+      const s = this.sessions.get(S512(sessionHash, 'sessionHash'));
+      if (s === undefined || s.expiresAt <= this.now()) return { ok: false, reason: 'no_session' };
+    }
     if (this.credentials.some((c) => c.id === credential.id)) return { ok: false, reason: 'duplicate' };
     if (this.credentials.length >= MAX_CREDENTIALS) return { ok: false, reason: 'too_many' };
     this.credentials.push(credential);
@@ -571,12 +576,13 @@ export class FakeState implements BridgeStateApi {
     }
   }
 
-  async deleteCredential(id: string): Promise<boolean> {
-    this.enter('deleteCredential', [id]);
+  async deleteCredential(id: string, keepSession?: string): Promise<boolean> {
+    this.enter('deleteCredential', keepSession === undefined ? [id] : [id, keepSession]);
     S512(id, 'id');
     const i = this.credentials.findIndex((c) => c.id === id);
     if (i < 0 || this.credentials.length <= 1) return false;
     this.credentials.splice(i, 1);
+    if (keepSession !== undefined) for (const k of [...this.sessions.keys()]) if (k !== keepSession) this.sessions.delete(k);
     return true;
   }
 

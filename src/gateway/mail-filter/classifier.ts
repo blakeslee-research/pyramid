@@ -27,9 +27,11 @@ import type { AiBinding, AiModel, CategoryId, ClassifyFailure, ClassifyInput, Cl
 /** Changes with any edit of a question, an instruction or the state's shape: it is part of every cached verdict's key.
  *  test/unit/gateway/mail-filter/classifier.test.ts pins the question texts together with it. */
 export const PROMPT_VERSION = 'v1';
-/** One call's time limit (no abort is documented for these models, so the call is abandoned, not cancelled). */
-export const CLASSIFY_TIMEOUT_MS = 2_500;
-/** How long the circuit stays open after a busy, failed or timed-out call. */
+/** One call's time limit (no abort is documented for these models, so the call is abandoned, not cancelled). It is shorter than
+ *  what the judge keeps in reserve before the tool call's deadline (verdicts.ts JUDGE_RESERVE_MS), so a call that uses all of
+ *  it still leaves time to answer. */
+export const CLASSIFY_TIMEOUT_MS = 6_000;
+/** How long the circuit stays open after FAILURES_IN_A_ROW calls in a row failed. */
 export const CIRCUIT_OPEN_MS = 30_000;
 const DAY_MS = 86_400_000;
 
@@ -180,15 +182,16 @@ export function createClassifier(ai: AiBinding | undefined, model: AiModel): Mai
 // ---------------------------------------------------------------------------------------------
 // The isolate's circuit
 
-/** This many malformed answers in a row open the circuit: the model's answers have changed shape, and every further call
- *  would be paid for and leave its message undecided. */
-export const MALFORMED_IN_A_ROW = 3;
+/** This many failed calls in a row (busy, a model error, a timeout, an answer of another shape) open the circuit: the model is
+ *  down, and every further call would be paid for and leave its message undecided. One slow or refused call is not an outage:
+ *  it leaves its own message undecided and no other. */
+export const FAILURES_IN_A_ROW = 3;
 
 /** Until when (epoch ms) this isolate makes no model call. */
 let openUntil = 0;
-/** Malformed answers since the last well-formed one. */
-let malformedRun = 0;
-let malformedLimit = MALFORMED_IN_A_ROW;
+/** Failed calls since the last well-formed answer. */
+let failedRun = 0;
+let failureLimit = FAILURES_IN_A_ROW;
 
 /** 'circuit' while the circuit is open at `now`, else null. */
 export function circuitReason(now: number): 'circuit' | null {
@@ -196,34 +199,35 @@ export function circuitReason(now: number): 'circuit' | null {
 }
 
 /**
- * Records one call's result, at the caller's clock: busy, a model error or a timeout opens the circuit for 30 seconds, the
- * used-up free allowance until the next UTC day (when it is reset), and the third malformed answer in a row for 30 seconds.
- * Only a well-formed answer starts that count again, so after those 30 seconds the next malformed one opens the circuit at
- * once. No answer closes it early: calls already under way may still succeed.
+ * Records one call's result, at the caller's clock: the third failure in a row opens the circuit for 30 seconds, and the
+ * used-up free allowance opens it at once until the next UTC day (when it is reset). Only a well-formed answer starts the count
+ * again, so after those 30 seconds the next failure opens the circuit at once. No answer closes it early: calls already under
+ * way may still succeed.
  */
 export function noteResult(result: ClassifyResult, now: number): void {
   if (result.kind !== 'failed') {
-    malformedRun = 0;
+    failedRun = 0;
     return;
   }
   if (result.reason === 'binding_missing') return;
-  if (result.reason === 'malformed') {
-    malformedRun += 1;
-    if (malformedRun < malformedLimit) return;
+  if (result.reason === 'quota') {
+    openUntil = Math.max(openUntil, (Math.floor(now / DAY_MS) + 1) * DAY_MS);
+    return;
   }
-  openUntil = Math.max(openUntil, result.reason === 'quota' ? (Math.floor(now / DAY_MS) + 1) * DAY_MS : now + CIRCUIT_OPEN_MS);
+  failedRun += 1;
+  if (failedRun >= failureLimit) openUntil = Math.max(openUntil, now + CIRCUIT_OPEN_MS);
 }
 
 // ---- test seam (no-op outside Vitest; same pattern as app.ts) --------------------------------------------------
 function isTestMode(): boolean {
   return (import.meta as { env?: { MODE?: string } }).env?.MODE === 'test';
 }
-/** Test-only: closes the circuit, which otherwise lasts from one test of a file to the next. `malformedLimit` (until the next
- *  close) replaces MALFORMED_IN_A_ROW: a test whose fake marks single messages unjudgeable with malformed answers passes
+/** Test-only: closes the circuit, which otherwise lasts from one test of a file to the next. `failureLimit` (until the next
+ *  close) replaces FAILURES_IN_A_ROW: a test whose fake marks single messages unjudgeable with malformed answers passes
  *  Infinity. */
-export function __closeCircuitForTest(o: { readonly malformedLimit?: number } = {}): void {
+export function __closeCircuitForTest(o: { readonly failureLimit?: number } = {}): void {
   if (!isTestMode()) return;
   openUntil = 0;
-  malformedRun = 0;
-  malformedLimit = o.malformedLimit ?? MALFORMED_IN_A_ROW;
+  failedRun = 0;
+  failureLimit = o.failureLimit ?? FAILURES_IN_A_ROW;
 }

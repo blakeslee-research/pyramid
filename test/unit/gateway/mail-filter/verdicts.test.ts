@@ -356,7 +356,7 @@ describe('the test box', () => {
     v.state.failNext('consumeQuotas');
     expect(kinds([await testVerdict(box(v), input('a'))])).toEqual(['undecided:budget']);
     expect(v.ai.calls).toEqual([]);
-    noteResult({ kind: 'failed', reason: 'busy' }, v.clock.now());
+    for (let i = 0; i < 3; i++) noteResult({ kind: 'failed', reason: 'busy' }, v.clock.now());
     expect(kinds([await testVerdict(box(v), input('a'))])).toEqual(['undecided:circuit']);
     v.clock.advance(30_000);
     v.ai.failNext('unknown');

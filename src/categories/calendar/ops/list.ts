@@ -22,6 +22,9 @@ import { presentCalendars, presentInstance } from '../present/icloud';
 
 /** The old service's MAX_INSTANCES: instances kept per listing before the sort and the page. */
 const MAX_INSTANCES = 10_000;
+/** Instances one event may add to a listing: above an hourly event over the longest range (93 days), so that no single
+ *  invitation (one that repeats every minute, say) can fill the listing and push the owner's other events out. */
+const MAX_INSTANCES_PER_EVENT = 2_500;
 
 /** What every calendar operation receives from the facade, besides its checked input. */
 export interface CalendarOpsEnv {
@@ -80,7 +83,8 @@ export function listCalendarsOp(env: CalendarOpsEnv): CalendarOperation<Calendar
  * before any query); per calendar in sorted order one query (a not_found skips that calendar); the expansion under one
  * work budget and one zone budget (the D-1 guard), the text filter, MAX_INSTANCES, the sort, the page and the next
  * cursor; the four listing log lines (`ical_skipped`, `expansion_limit`, `series_skipped:<reason>`, the zone reasons),
- * each with `cid`; `skipped` when series were not expanded. Instances are built by the presenter. Each calendar's path is
+ * and `instance_limit`, each with `cid`; `skipped` counts the events that are missing, in whole or in part: unreadable ones,
+ * ones cut by an instance cap, and series that were not expanded. Instances are built by the presenter. Each calendar's path is
  * decoded (decodePathId 'k1') before queryEvents is called. The `href_skipped` lines of the listing and of every query are
  * the connector's (see listCalendarsOp), written by the core at the point each response was parsed, which is before the
  * four lines above.
@@ -106,6 +110,8 @@ export function listEventsOp(env: CalendarOpsEnv, q: CheckedListQuery): Calendar
     const all: { inst: EventInstance; startMs: number }[] = [];
     let limitHits = 0;
     let skipped = 0;
+    /** Events with instances left out by the two instance caps. */
+    let cut = 0;
     // D-1 / P-1: one work budget and one zone budget for the whole listing; series and zones beyond them are
     // skipped (reported in `skipped` and logged by reason), never iterated.
     const budget = newExpansionBudget();
@@ -126,11 +132,17 @@ export function listEventsOp(env: CalendarOpsEnv, q: CheckedListQuery): Calendar
         try {
           const root = parseIcs(r.ics);
           const eventId = encodePathId('e1', r.local);
+          const limitsBefore = limitHits;
           withZones(root, window, () => {
             const opts = { ownerTz, onLimit: () => { limitHits++; }, onSkip: (reason: string) => bump(seriesSkips, reason), budget };
+            let own = 0;
             for (const occ of expandInWindow(root, start.ms, end.ms, opts)) {
               if (text !== null && !matchesText(occ.item, text)) continue;
-              if (all.length >= MAX_INSTANCES) break;
+              if (all.length >= MAX_INSTANCES || own >= MAX_INSTANCES_PER_EVENT) {
+                if (limitHits === limitsBefore) cut++;   // an event already counted as over its budget is counted once
+                break;
+              }
+              own++;
               all.push({ inst: presentInstance(occ, { eventId, calendarId: cal.id, etag: r.etag, writable: cal.writable, cfg }), startMs: occ.startMs });
             }
           }, { zoneBudget, onZoneSkip: (reason) => bump(zoneSkips, reason) });
@@ -145,7 +157,9 @@ export function listEventsOp(env: CalendarOpsEnv, q: CheckedListQuery): Calendar
     // The reasons the expansion reports are the closed lists of ToolLogReason (recurrence.ts onSkip / onZoneSkip).
     for (const [reason, count] of seriesSkips) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: `series_skipped:${reason}` as ToolLogReason, count });
     for (const [reason, count] of zoneSkips) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: reason as ToolLogReason, count });
-    let seriesSkipped = limitHits;
+    if (cut > 0) log.line({ level: 'warn', event: 'upstream', upstream: 'caldav', reason: 'instance_limit', count: cut });
+    // Everything that is missing from the page counts: unreadable events, cut events and series that were not expanded.
+    let seriesSkipped = limitHits + skipped + cut;
     for (const count of seriesSkips.values()) seriesSkipped += count;
     all.sort((a, b) => a.startMs - b.startMs
       || (a.inst.eventId < b.inst.eventId ? -1 : a.inst.eventId > b.inst.eventId ? 1 : 0)

@@ -58,7 +58,7 @@ export function securityPage(v: SecurityView, nonce: string): string {
     ? '<p>No passkey is enrolled.</p>'
     : table(['Name', 'Created', 'Last used', ''], v.passkeys.map((p) => [
       esc(p.name), esc(fmtTime(p.createdAt)), esc(fmtTime(p.lastUsedAt)),
-      v.passkeys.length > 1 ? actionForm(v, 'passkey-delete', 'Delete', { fields: { credentialId: p.id }, confirm: 'Delete this passkey?' }) : '',
+      v.passkeys.length > 1 ? actionForm(v, 'passkey-delete', 'Delete', { fields: { credentialId: p.id }, confirm: 'Delete this passkey? Every other signed-in session ends too.', passkey: true }) : '',
     ]), { id: 'passkeys' });
 
   const grants = v.grants.length === 0
@@ -88,7 +88,7 @@ ${passkeys}
 ${redirects.rows}
 </dl></div>
 ${redirects.warning}
-<p>${actionForm(v, 'client-rotate', v.oauthClientId === null ? 'Create OAuth client' : 'Rotate OAuth client', { confirm: v.oauthClientId === null ? 'Create the OAuth client? Its secret is shown once.' : 'Rotate the OAuth client? The current client and all of its grants stop working.' })}</p>
+<p>${actionForm(v, 'client-rotate', v.oauthClientId === null ? 'Create OAuth client' : 'Rotate OAuth client', { passkey: true, confirm: v.oauthClientId === null ? 'Create the OAuth client? Its secret is shown once.' : 'Rotate the OAuth client? The current client and all of its grants stop working.' })}</p>
 
 <h2>Grants</h2>
 ${grants}

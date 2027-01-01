@@ -21,6 +21,7 @@ export const NOTICES: Readonly<Record<string, string>> = Object.freeze({
   'revoke-failed': 'Passkey enrolled. The earlier OAuth grants no longer work, but deleting them failed: click “Revoke all grants” below to remove them.',
   'passkey-added': 'Passkey added.',
   'passkey-deleted': 'Passkey deleted.',
+  'passkey-needed': 'Nothing was changed: this needs your passkey. Try again and confirm with a passkey you already use here.',
   'passkey-last': 'The last passkey cannot be deleted.',
   'passkey-unknown': 'No such passkey.',
   'kill-on': 'Kill switch is ON: /mcp and /token answer 503 until you turn it off.',
@@ -104,11 +105,15 @@ export function accountLabel(account: string): string {
 export interface FormTokens { csrf: string; actionToken: string }
 
 /** A POST form to /owner/action: CSRF field, single-use action token and the action name; `confirm` is a data-* attribute the script reads. */
-export function actionForm(t: FormTokens, action: string, label: string, opts: { fields?: Record<string, string>; confirm?: string } = {}): string {
+export function actionForm(t: FormTokens, action: string, label: string, opts: { fields?: Record<string, string>; confirm?: string; passkey?: boolean } = {}): string {
   const fields = Object.entries(opts.fields ?? {})
     .map(([k, val]) => `<input type="hidden" name="${esc(k)}" value="${esc(val)}">`).join('');
   const confirm = opts.confirm !== undefined ? ` data-confirm="${esc(opts.confirm)}"` : '';
-  return `<form class="inline" method="post" action="/owner/action"${confirm}><input type="hidden" name="csrf" value="${esc(t.csrf)}"><input type="hidden" name="at" value="${esc(t.actionToken)}"><input type="hidden" name="action" value="${esc(action)}">${fields}<button type="submit">${esc(label)}</button></form>`;
+  // `passkey`: one of owner.ts STEPUP_ACTIONS. The script runs the passkey check and fills the hidden field before the form goes.
+  const passkey = opts.passkey === true ? ' data-passkey' : '';
+  const stepup = opts.passkey === true ? '<input type="hidden" name="stepup" value="">' : '';
+  const status = opts.passkey === true ? '<span class="status" role="status" aria-live="polite"></span>' : '';
+  return `<form class="inline" method="post" action="/owner/action"${confirm}${passkey}><input type="hidden" name="csrf" value="${esc(t.csrf)}"><input type="hidden" name="at" value="${esc(t.actionToken)}"><input type="hidden" name="action" value="${esc(action)}">${fields}${stepup}<button type="submit">${esc(label)}</button>${status}</form>`;
 }
 
 export function onOff(on: boolean, onText = 'ON', offText = 'off'): string {

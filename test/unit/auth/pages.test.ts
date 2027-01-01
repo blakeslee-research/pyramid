@@ -640,7 +640,7 @@ describe('security page', () => {
     const two = page();
     expect(postForms(two).filter((f) => f.includes('value="passkey-delete"'))).toHaveLength(2);
     expect(two).toContain('name="credentialId"');
-    expect(two).toContain('data-confirm="Delete this passkey?"');
+    expect(two).toContain('data-confirm="Delete this passkey? Every other signed-in session ends too." data-passkey>');
     expect(two).toContain('<button id="add-passkey" type="button" data-csrf="csrf-token">Add a passkey</button>');
     expect(two).not.toContain('Only one passkey');
     const one = page({ passkeys: [{ id: 'p1', name: 'One', createdAt: 0, lastUsedAt: null }] });
@@ -652,6 +652,8 @@ describe('security page', () => {
     const rotate = page({ oauthClientId: 'cid-1', redirectUris: ['https://a/cb'], registeredRedirects: { state: 'registered', uris: ['https://b/cb'] } });
     expect(rotate).toContain('<button type="submit">Rotate OAuth client</button>');
     expect(rotate).toContain('value="client-rotate"');
+    expect(postForms(rotate).filter((f) => f.includes('data-passkey')).map((f) => /name="action" value="([^"]+)"/.exec(f)?.[1]))
+      .toEqual(['passkey-delete', 'passkey-delete', 'client-rotate']);
     expect(rotate).toContain('id="redirect-mismatch"');
     expect(rotate).toContain('<dt>Active client ID</dt><dd><code>cid-1</code></dd>');
     expect(page({ oauthClientId: null, registeredRedirects: { state: 'no_client' } })).toContain('Create OAuth client');

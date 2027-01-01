@@ -11,6 +11,7 @@ import { env as workerEnv } from 'cloudflare:workers';
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/server';
 import { createAuthFront } from '../../../src/auth/front';
+import { STEPUP_ACTIONS } from '../../../src/auth/owner';
 import type { RequestScope } from '../../../src/core/context';
 import { b64urlEncode, randomToken } from '../../../src/core/crypto';
 import type { Env, ExportedHandlerWithFetch } from '../../../src/core/env';
@@ -115,6 +116,8 @@ export function withoutSiteIcon(html: string): string {
 /** A browser: a cookie jar (honouring Max-Age=0), a fixed client IP, and same-origin request helpers. */
 export class Browser {
   readonly cookies = new Map<string, string>();
+  /** The authenticator last enrolled or signed in with here; confirms the actions that need a passkey. */
+  auth: SoftAuthenticator | null = null;
   constructor(readonly h: Harness, readonly ip: string | null = OWNER_IP) {}
 
   absorb(res: Response): void {
@@ -183,6 +186,7 @@ export async function enrollOwner(browser: Browser, auth: SoftAuthenticator, o: 
   if (opts.status !== 200) throw new Error(`setup/options ${opts.status}`);
   const { options } = (await opts.json()) as { options: Parameters<SoftAuthenticator['register']>[0] };
   const reg = await auth.register(options);
+  browser.auth = auth;
   return browser.postJson('/setup/verify', { setupToken: token, name: o.name ?? 'Laptop', response: reg });
 }
 
@@ -195,6 +199,7 @@ export async function login(browser: Browser, auth: SoftAuthenticator, assertOpt
   if (o.status !== 200) throw new Error(`login/options ${o.status}`);
   const { options } = (await o.json()) as { options: PublicKeyCredentialRequestOptionsJSON };
   const a = await auth.assert(options, assertOpts);
+  browser.auth = auth;
   return browser.postJson('/owner/login/verify', { response: a });
 }
 
@@ -217,10 +222,27 @@ export function actionTokenFrom(html: string): string {
   return unescapeHtml(m[1]);
 }
 
-/** Loads the owner page and submits one of its forms, as a browser does (CSRF and the page's action token). */
-export async function ownerAction(browser: Browser, action: string, fields: Record<string, string> = {}): Promise<Response> {
+/** The `stepup` field for a passkey-confirmed action form, answered by `auth`; '' when the server gives no options. */
+export async function actionStepUp(browser: Browser, form: Record<string, string>, auth: SoftAuthenticator): Promise<string> {
+  const { csrf, at, action, credentialId } = form;
+  const res = await browser.postJson('/owner/action/options', { csrf, at, action, ...(credentialId !== undefined ? { credentialId } : {}) });
+  if (res.status !== 200) return '';
+  const { options } = (await res.json()) as { options: PublicKeyCredentialRequestOptionsJSON };
+  // A passkey without a signature counter stays at 0 (many real ones are), so a test may still send one assertion twice later.
+  const counterless = (browser.h.state as FakeState | undefined)?.credentials?.every((c) => c.counter === 0) === true;
+  return JSON.stringify({ challenge: options.challenge, assertion: await auth.assert(options, counterless ? { counter: 0 } : {}) });
+}
+
+/**
+ * Loads the owner page and submits one of its forms, as a browser does (CSRF and the page's action token). An action that needs
+ * a passkey is confirmed with `auth`, by default the authenticator this browser last enrolled or signed in with.
+ */
+export async function ownerAction(browser: Browser, action: string, fields: Record<string, string> = {},
+  auth: SoftAuthenticator | null = browser.auth): Promise<Response> {
   const html = await ownerHtml(browser);
-  return browser.postForm('/owner/action', { csrf: csrfFrom(html), at: actionTokenFrom(html), action, ...fields });
+  const form: Record<string, string> = { csrf: csrfFrom(html), at: actionTokenFrom(html), action, ...fields };
+  if ((STEPUP_ACTIONS as readonly string[]).includes(action) && auth !== null) form.stepup = await actionStepUp(browser, form, auth);
+  return browser.postForm('/owner/action', form);
 }
 
 export interface ClientCreds { clientId: string; clientSecret: string }

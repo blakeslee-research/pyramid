@@ -305,7 +305,7 @@ describe('D-1: recurring events the bridge could not expand are pointed out in p
     const { result } = enveloped(await callTool(h, 'calendar_list_events', range));
     expect(result.skipped).toBe(2);
     expect(result.items[0].recurrenceUnexpanded).toBe(true);
-    expect(result.note).toMatch(/^2 recurring event\(s\) could not be expanded safely/);
+    expect(result.note).toMatch(/^2 event\(s\) could not be read or fully expanded/);
     expect(result.note).toContain('Apple Calendar on a device');
     h.fake.calendar.impl.listEvents = async () => ({ items: [fakeEventInstance({ isRecurring: true, recurrenceUnexpanded: true })], nextCursor: null });
     const flaggedOnly = enveloped(await callTool(h, 'calendar_list_events', range)).result;

@@ -113,6 +113,32 @@ describeBoth('enrollment (SEC-8)', (make) => {
     expect((await state.listCredentials()).map((c) => c.id)).toEqual([b.id]);
   });
 
+  it('add with a session hash stores nothing once that session has ended or expired (SEC-119)', async () => {
+    const { state, clock } = await make();
+    await state.enrollCredential(setup('h', credential()));
+    await state.createSession('tok-1', 'csrf-1', 600);
+    const added = credential();
+    expect(await state.enrollCredential({ mode: 'add', credential: added, sessionHash: 'tok-1' })).toEqual({ ok: true, replaced: 0 });
+    expect(await state.enrollCredential({ mode: 'add', credential: credential(), sessionHash: 'tok-none' })).toEqual({ ok: false, reason: 'no_session' });
+    clock.advance(600_000);
+    expect(await state.enrollCredential({ mode: 'add', credential: credential(), sessionHash: 'tok-1' })).toEqual({ ok: false, reason: 'no_session' });
+    expect(await state.listCredentials()).toHaveLength(2);
+  });
+
+  it('deleteCredential with a session to keep ends every other session, and none when nothing was deleted', async () => {
+    const { state } = await make();
+    const a = credential();
+    const b = credential();
+    await state.enrollCredential(setup('h', a));
+    for (const t of ['tok-1', 'tok-2']) await state.createSession(t, `csrf-${t}`, 600);
+    expect(await state.deleteCredential(a.id, 'tok-1')).toBe(false);   // the last passkey
+    expect(await state.getSession('tok-2')).not.toBeNull();
+    await state.enrollCredential(add(b));
+    expect(await state.deleteCredential(a.id, 'tok-1')).toBe(true);
+    expect(await state.getSession('tok-1')).not.toBeNull();
+    expect(await state.getSession('tok-2')).toBeNull();
+  });
+
   it('two concurrent setup verifications with one token: exactly one succeeds', async () => {
     const { state } = await make();
     const a = credential();

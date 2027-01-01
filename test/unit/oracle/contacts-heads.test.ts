@@ -290,7 +290,9 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // mf-classify@m:<account>, mf-withheld@m:<account>; UTC day only) in ScopedDailyQuotaKey, isQuotaKey and isDailyQuotaKey, OR-ed after the
   // existing forms, and auditQuery's comment now says it reads its window once; git diff showed only additions, so every key the copies use
   // is accepted and refused exactly as before.
-  'src/core/state.ts': '4b5661ce3ae2e83916fd1d757841114b555622db5c71ef134aeaff09c4cd32b8',
+  // 2026-12-31 review fixes: enrollCredential's 'add' gains an optional sessionHash and the outcome 'no_session', and deleteCredential an optional
+  // keepSession (types and comments only); no copy calls either method.
+  'src/core/state.ts': 'c4ce98f9d68ed4213ef6662e1468d2340a23aead09be3f71374e6b3fbd434a9a',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -298,7 +300,9 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
   // D6b: two declared fixes that move BOTH sides of the comparison: D-FIX-BDAY (a birthday without a year reads --MM-DD)
   // and D-FIX-MARKER (a created card carries X-PYRAMID-CREATED:1).
-  'src/protocols/vcard/vcard-map.ts': 'dfeddfb2bbf40ac6b6d94a76bfb2a587a01bfed96cea1f21a19898a5a1538346',
+  // 2026-12-31 review fixes: the names a card is shown under (shownNameKeys), and a rename of a bridge-created card writes FN and N; declared
+  // behaviour changes, tested in test/unit/categories/contacts/ops.test.ts. Every other edit is as before.
+  'src/protocols/vcard/vcard-map.ts': '49eb3bbb77d86329599a65750d68646d163e20c7162be473d871f319959b5819',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
   'src/state/state-keys.ts': '3073a1d95814d6b1d777cede9d9dac32b7e41d2301b889efa7b6334bd061b0d3',
 });

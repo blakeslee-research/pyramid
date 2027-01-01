@@ -286,7 +286,9 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // mf-classify@m:<account>, mf-withheld@m:<account>; UTC day only) in ScopedDailyQuotaKey, isQuotaKey and isDailyQuotaKey, OR-ed after the
   // existing forms, and auditQuery's comment now says it reads its window once; git diff showed only additions, so every key the copies use
   // is accepted and refused exactly as before.
-  'src/core/state.ts': '4b5661ce3ae2e83916fd1d757841114b555622db5c71ef134aeaff09c4cd32b8',
+  // 2026-12-31 review fixes: enrollCredential's 'add' gains an optional sessionHash and the outcome 'no_session', and deleteCredential an optional
+  // keepSession (types and comments only); no copy calls either method.
+  'src/core/state.ts': 'c4ce98f9d68ed4213ef6662e1468d2340a23aead09be3f71374e6b3fbd434a9a',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -294,7 +296,9 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
   // D6b: two declared fixes that move BOTH sides of the comparison (re-pinned counts in facade-differential.test.ts):
   // D-FIX-ALARM (stripEmailAlarms no longer skips the alarm after one it removes) and D-FIX-URL (an empty URL reads null).
-  'src/protocols/ical/ical-map.ts': '807765b1bc18c8f8b51d1c760345114d8b83bf761ee4037f2f1005a2dbd73955',
+  // 2026-12-31 review fixes: new times on a whole series move its exceptions along (moveSeries), and a date-only UNTIL ends with the
+  // event's own day; both are declared behaviour changes, tested in test/unit/calendar/series-move.test.ts. Every other edit is as before.
+  'src/protocols/ical/ical-map.ts': '69d658c692cec3d5ed07b3c1b4f0cb2eb2005bcda8245314040d00a1a5dd9ff7',
   'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
   'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
   'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',

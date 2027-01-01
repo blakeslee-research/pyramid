@@ -249,8 +249,8 @@ The `reason` on the `"event":"mail_filter"` log line says why:
 |---|---|---|
 | `budget` | Your daily budget of AI checks is used up (or the store that counts them did not answer) | Wait until 00:00 UTC, or raise the budget (passkey). It applies on the next call |
 | `quota` | Cloudflare says the free daily allowance is used up | Wait until 00:00 UTC |
-| `busy`, `timeout`, `model`, `circuit` | The model is busy, slow (over 2.5 seconds) or failing. Pyramid stops asking for 30 seconds, then tries again | Ask again in a minute. If it lasts, check Cloudflare's status, or turn AI checking off (passkey): your rules and word lists keep working, and mail only the AI would have caught becomes visible |
-| `malformed` | A message's headers cannot be read, or the model's answers have changed shape | One message now and then: nothing to do. Every search: report it |
+| `busy`, `timeout`, `model`, `circuit` | The model is busy, slow (over 6 seconds) or failing. That message stays hidden until the next search asks again. After three failures in a row (`circuit`) Pyramid stops asking for 30 seconds, then tries again | Ask again in a minute. If it lasts, check Cloudflare's status, or turn AI checking off (passkey): your rules and word lists keep working, and mail only the AI would have caught becomes visible |
+| `malformed` | A message's headers cannot be read, or the model's answers have changed shape (three in a row count as failing, as above) | One message now and then: nothing to do. Every search: report it |
 | `binding_missing` | The `"ai"` line is not in `wrangler.jsonc` while AI checking is on. Every message your rules and word lists do not already hide is then hidden too, so Claude sees **no mail** on that account | Add the line and deploy, or turn AI checking off (passkey) |
 | `section_unreadable` | The stored filter cannot be read by this version: **all mail** is refused, for every account | **Undo** the last filter change on **Changes** (passkey), or deploy the version that wrote it |
 | `cache_read_failed`, `cache_write_failed` | Saved scores could not be read or saved, so a message is checked again | Nothing, unless it keeps happening |
@@ -289,7 +289,7 @@ Every control is a form protected by your session, a CSRF token, an `Origin` che
 | Button (page) | Effect |
 |---|---|
 | **Sign out** | Ends your owner session. |
-| **Turn ON** / **Turn off** (kill switch, Overview) | Soft kill switch on or off ([below](#kill-switches)). Turning it on asks for confirmation. |
+| **Turn ON** / **Turn off** (kill switch, Overview) | Soft kill switch on or off ([below](#kill-switches)). Turning it on asks for confirmation; turning it off asks for your passkey. |
 | **Reset** (circuit breaker, Overview) | Closes the circuit breaker ([below](#the-circuit-breaker)). |
 | **Connect Claude now** (Overview) | Opens a 10-minute window in which one new connection can be approved. |
 | **Disarm** (Overview) | Closes that window at once. |
@@ -315,11 +315,11 @@ Every control is a form protected by your session, a CSRF token, an `Origin` che
 | **Send to Trash instead** (removed mail, Accounts) | Shown while removed mail goes to Archive. Makes `remove` send mail to Trash from now on. Asks for confirmation first. The page then says "Removed mail now goes to Trash." Mail that is already in Archive stays there. |
 | **Send to Archive instead** (removed mail, Accounts) | Shown while removed mail goes to Trash. Makes `remove` send mail to Archive from now on. Asks for no confirmation. Mail already in Trash stays there. |
 | **Create OAuth client** (Security) | Shown while no client exists. Creates the confidential client for `own` mode and shows its id and secret **once**. |
-| **Rotate OAuth client** (Security) | Shown once a client exists. Creates a new client, shows its id and secret once, and invalidates **every** existing grant immediately. The old client can no longer authenticate. |
+| **Rotate OAuth client** (Security) | Shown once a client exists. Creates a new client, shows its id and secret once, and invalidates **every** existing grant immediately. The old client can no longer authenticate. Asks for your passkey, as creating the first one does. |
 | **Revoke** (per grant, Security) | Revokes one connection ([timing below](#revocation-timing)). |
 | **Revoke all grants** (Security) | Revokes every connection, effective immediately. |
-| **Add a passkey** (Security) | Registers an additional passkey (up to 10). |
-| **Delete** (per passkey, Security) | Deletes a passkey. Shown only while two or more exist; the last passkey cannot be deleted. |
+| **Add a passkey** (Security) | Registers an additional passkey (up to 10). Two clicks: confirm with a passkey you already use here, then **Create the new passkey**. |
+| **Delete** (per passkey, Security) | Deletes a passkey. Asks for a passkey (any enrolled one) and signs out every other owner session. Shown only while two or more exist; the last passkey cannot be deleted. |
 | **Download** (per backup, Activity) | Downloads one stored backup as a file (`GET /owner/backup/<id>`). |
 
 The removed-mail switch is a choice between two destinations that an agent can already reach with `trash` and `moveTo`, and neither deletes anything, so it widens nothing and needs no passkey; the agent cannot change it.
@@ -379,7 +379,7 @@ The circuit breaker resets by itself when the stored password changes (it compar
 
 ### OAuth client (id and secret)
 
-1. On the Security page (`/owner/security`), click **Rotate OAuth client** and confirm. Every existing grant stops working at once.
+1. On the Security page (`/owner/security`), click **Rotate OAuth client** and confirm with your passkey. Every existing grant stops working at once.
 2. Store the new id and secret in your password manager (shown once). If you reload the page you get the 409 page; the values you were shown stay valid.
 3. Click **Connect Claude now**, then re-add the connector in Claude with the new id and secret, and approve with your passkey.
 
@@ -396,7 +396,7 @@ Rotate whenever the secret may have been seen by anyone else, and after changing
 
 ### Passkeys
 
-On the Security page (`/owner/security`): add a new passkey first, sign in with it to test it, then delete the old one. Keep at least two. Up to 10 are allowed. Passkeys are bound to `PUBLIC_HOSTNAME`; do not change the hostname.
+On the Security page (`/owner/security`): add a new passkey first (you confirm with the old one), sign in with it to test it, then delete the old one. Keep at least two. Up to 10 are allowed. Passkeys are bound to `PUBLIC_HOSTNAME`; do not change the hostname.
 
 ---
 

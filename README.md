@@ -26,7 +26,7 @@ The design starts from an uncomfortable fact: **the client is a language model, 
  └──────────┬─────────────────────────────────────────────┬─────────────────┘
             ▼                                             ▼
    Durable Object (SQLite)                  iCloud · Microsoft Graph · Gmail
-   all atomic state                         and owner-defined web services
+   all atomic state
 ```
 
 Policy lives above the connectors. A connector turns one provider's protocol into a shared data model and does nothing else; whether an action is allowed is decided by code it cannot call around.
@@ -73,7 +73,6 @@ The owner can hide mail by sender, folder, subject, built-in category or an opti
 
 - 20 tools across mail, calendar and contacts, with search fanning out over every account ([reference](docs/TOOLS.md)).
 - Tools the owner can rename, hide, or preset with fixed arguments, such as "send, but only to my accountant".
-- Owner-defined web tools: HTTPS only, fixed host, no redirects, with a sealed key bound to that tool and host.
 - A passkey-protected panel for accounts, switches, limits, a change log with undo, and the audit trail.
 
 ## Testing
@@ -93,7 +92,8 @@ Findings from security reviews are kept as [regression tests](test/review). In t
 - **It cannot stop exfiltration through the agent's other tools.** If the same session can browse the web or call another service, whatever it reads here can leave that way. This is true of any mail connector. See [Security](docs/SECURITY.md).
 - One owner. It is not a multi-user service.
 - Daily action caps are optional and none are set by default.
-- iCloud mail, calendar and contacts have been exercised against the live service. The Google and Microsoft paths and web tools are proven against scripted fakes and still on the live checklist.
+- iCloud mail, calendar and contacts have been exercised against the live service. The Google and Microsoft paths are proven against scripted fakes and still on the live checklist.
+- Tools that call other web services are designed ([S4](docs/GATEWAY-DESIGN.md)) and not built.
 - Generic IMAP, CalDAV and CardDAV connectors exist in the tree but cannot yet be configured. The DAV ones are still shaped around iCloud, so some integration tests against Radicale fail.
 
 ## How it was built

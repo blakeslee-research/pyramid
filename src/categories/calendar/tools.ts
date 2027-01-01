@@ -90,8 +90,8 @@ export function explainCalendarWrite(r: CalendarWriteResult, kind: CalendarWrite
 }
 
 /**
- * D-1: a plain statement when recurring events could not be expanded (their repeat rule is unsafe or too costly for
- * the bridge), so the model and the owner know something is missing and where to look. Data unchanged.
+ * D-1: a plain statement when events are missing from a listing (unreadable, over an instance cap, or with a repeat rule
+ * that is unsafe or too costly for the bridge), so the model and the owner know something is missing and where to look. Data unchanged.
  */
 export function noteUnexpandedListing(p: Page<EventInstance>): Page<EventInstance> & { note?: string } {
   const skipped = p.skipped ?? 0;
@@ -101,8 +101,8 @@ export function noteUnexpandedListing(p: Page<EventInstance>): Page<EventInstanc
 
 /** The note text of a listing (the same sentences as noteUnexpandedListing): `skipped` is the sum over the sources. */
 export function unexpandedNote(skipped: number): string {
-  const count = skipped > 0 ? `${skipped} recurring event(s) could not be expanded safely, so some or all of their occurrences are missing here. ` : '';
-  return `${count}Events marked recurrenceUnexpanded are shown once, as stored, without their other occurrences. Check recurring events in Apple Calendar on a device.`;
+  const count = skipped > 0 ? `${skipped} event(s) could not be read or fully expanded, so they or some of their occurrences are missing here. ` : '';
+  return `${count}Events marked recurrenceUnexpanded are shown once, as stored, without their other occurrences. Check Apple Calendar on a device.`;
 }
 
 export function noteUnexpandedEvent(e: EventDetail): EventDetail & { note?: string } {
