@@ -356,7 +356,7 @@ describe('the test box', () => {
     v.state.failNext('consumeQuotas');
     expect(kinds([await testVerdict(box(v), input('a'))])).toEqual(['undecided:budget']);
     expect(v.ai.calls).toEqual([]);
-    noteResult({ kind: 'failed', reason: 'busy' }, v.clock.now());
+    for (let i = 0; i < 3; i++) noteResult({ kind: 'failed', reason: 'busy' }, v.clock.now());
     expect(kinds([await testVerdict(box(v), input('a'))])).toEqual(['undecided:circuit']);
     v.clock.advance(30_000);
     v.ai.failNext('unknown');
@@ -368,15 +368,27 @@ describe('the panel\'s figures', () => {
   it('readFilterUsage reads every counter in batches of 32 and changes none', async () => {
     const w = world();
     const accounts = ['icloud', ...Array.from({ length: 32 }, (_, i) => `acct-${i}`)];
-    await w.state.consumeQuotas([{ key: 'mf-classify@g', amount: 9, limit: null }, { key: 'mf-test@g', amount: 2, limit: null }, { key: 'mf-classify@m:acct-31', amount: 4, limit: null }, { key: 'mf-withheld@m:icloud', amount: 6, limit: null }]);
+    await w.state.consumeQuotas([{ key: 'mf-classify@g', amount: 9, limit: null }, { key: 'mf-test@g', amount: 2, limit: null }, { key: 'mf-classify@m:acct-31', amount: 4, limit: null }, { key: 'mf-withheld@m:icloud', amount: 6, limit: null }, { key: 'mf-unchecked@m:icloud', amount: 1, limit: null }]);
     const u = (await readFilterUsage(w.state, [...accounts, 'icloud', '*']))!;
     expect([u.classifiedGlobal, u.tests, Object.keys(u.accounts).length]).toEqual([9, 2, 33]);
-    expect([u.accounts.icloud, u.accounts['acct-31'], u.accounts['acct-0']]).toEqual([{ classified: 0, withheld: 6 }, { classified: 4, withheld: 0 }, { classified: 0, withheld: 0 }]);
-    expect(w.state.callCount('consumeQuotas')).toBe(1 + 3);   // 68 keys
+    expect([u.accounts.icloud, u.accounts['acct-31'], u.accounts['acct-0']]).toEqual([{ classified: 0, withheld: 6, unchecked: 1 }, { classified: 4, withheld: 0, unchecked: 0 }, { classified: 0, withheld: 0, unchecked: 0 }]);
+    expect(w.state.callCount('consumeQuotas')).toBe(1 + 3 + 2);   // 68 keys, then 33
     expect(used(w, 'mf-classify@g')).toBe(9);
     w.state.failNext('consumeQuotas');
     expect(await readFilterUsage(w.state, accounts)).toBe(null);
   });
+
+  it('a store that does not know the unchecked key yet still counts and shows the rest', async () => {
+    const w = world();
+    const real = w.state.consumeQuotas.bind(w.state);
+    w.state.consumeQuotas = ((items: Parameters<typeof real>[0]) => {
+      if (items.some((x) => x.key.startsWith('mf-unchecked'))) throw new Error('invalid key');
+      return real(items);
+    }) as typeof w.state.consumeQuotas;
+    await countWithheld(w.state, 'work', 3, 2);
+    expect((await readFilterUsage(w.state, ['work']))!.accounts.work).toEqual({ classified: 0, withheld: 3, unchecked: null });
+  });
+
 
   it('budgetCost: the default budget fits in the free allowance on Clef-flash and not on Clef 2', () => {
     const flash = budgetCost('clef-flash', 2_000);

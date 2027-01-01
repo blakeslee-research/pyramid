@@ -335,10 +335,11 @@ describe('the closed sets are exactly the values their sources can produce', () 
     assertType<Equal<Extract<CalendarWriteCheck, { code: 'gate_refused' }>['reason'], 'shared_calendar'>>();
     assertType<Equal<ToolLogGateRefusal,
       Extract<AttendeeGate, { decision: 'refused' }>['reason'] | Extract<CalendarWriteCheck, { code: 'gate_refused' }>['reason'] | 'participant_mismatch'>>();
-    // ical-map raises gate_refused with a literal reason only for the participant mismatch; its other gate_refused carry
+    // ical-map raises gate_refused with a literal reason only for the participant mismatch and for a guest list that would
+    // uninvite the guests an event has (the gate's own reason for them); its other gate_refused carry
     // the attendee gate's typed reason.
     const icalLiterals = [...ICAL_MAP_SRC.matchAll(/new BridgeError\('gate_refused', \{ reason: '([a-z_]+)'/g)].map((m) => m[1]);
-    expect([...new Set(icalLiterals)]).toEqual(['participant_mismatch']);
+    expect([...new Set(icalLiterals)].sort()).toEqual(['participant_mismatch', 'participants_not_allowlisted']);
     for (const r of icalLiterals) expect(TOOL_LOG_DECISIONS).toContain(`refused:${r}`);
     expect(ICAL_MAP_SRC.match(/new BridgeError\('gate_refused', \{ reason: g\.reason \}\)/g)?.length).toBeGreaterThan(0);
   });

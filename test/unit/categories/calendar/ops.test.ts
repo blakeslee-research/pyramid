@@ -829,13 +829,9 @@ describe('calendar_list_events: the frozen service and the operation make the sa
     ['an unknown calendar id: not_found before any query', w(), { tool: 'list_events', q: { ...Q_NOV, calendarIds: [calId(CAL.home), calId('/123/calendars/nope/')] } }],
     ['a calendar that vanished (its query is not found) is skipped', w({ queries: { ...QUERIES, [CAL.work]: err('not_found') } }), { tool: 'list_events', q: Q_NOV }],
     ['any other query error aborts the listing', w({ queries: { ...QUERIES, [CAL.work]: err('upstream_unavailable', { reason: 'server_error' }) } }), { tool: 'list_events', q: Q_NOV }],
-    ['an unparseable resource is skipped and logged', w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'broken.ics'), BROKEN, '"b"'), evXml(P, PLAIN, '"p"')) } }),
-      { tool: 'list_events', q: Q_NOV }],
     ['an event path too long for an id aborts the listing (one over-long event address fails the whole listing)', w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(P, PLAIN, '"p"'), evXml(LONG_EVENT, PLAIN, '"l"')) } }),
       { tool: 'list_events', q: Q_NOV }],
     ['a calendar path too long for an id: internal before any query', w({ listing: ms(calXml(CAL.home, { name: 'Home' }), calXml(LONG_CAL, { name: 'Long' })) }),
-      { tool: 'list_events', q: Q_NOV }],
-    ['a series that runs out of its budget: expansion_limit, counted', w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'sec.ics'), SECONDLY, '"s"'), evXml(P, PLAIN)) } }),
       { tool: 'list_events', q: Q_NOV }],
     ['an unsafe series is skipped with its reason, shown as stored and counted', w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'two.ics'), TWO_RULES, '"t"'), evXml(P, PLAIN)) } }),
       { tool: 'list_events', q: Q_NOV }],
@@ -850,6 +846,36 @@ describe('calendar_list_events: the frozen service and the operation make the sa
   it.each(CASES)('%s', async (_name, world, call) => {
     await compare(world, call);
   }, 60_000); // CPU-bound (the recurrence-budget case): its own budget so the full parallel suite cannot push it past vitest's 5 s default
+
+  // Declared differences from the frozen service: a listing says when events are missing, and one event cannot fill it.
+  it('an unreadable event is logged as before and now also counted in skipped', async () => {
+    const world = w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'broken.ics'), BROKEN, '"b"'), evXml(P, PLAIN, '"p"')) } });
+    const call: Call = { tool: 'list_events', q: Q_NOV };
+    const old = await runOld(world, (svc) => callOld(svc, call));
+    const neu = await runNew(world, call);
+    expect(unmarked(neu.tl)).toEqual(old.tl);
+    expect(neu.value).toEqual({ ...(old.value as object), skipped: 1 });
+  });
+
+  it('a series that repeats every second runs out of its budget, is counted once, and no longer hides the other events', async () => {
+    const world = w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'sec.ics'), SECONDLY, '"s"'), evXml(P, PLAIN)) } });
+    const call: Call = { tool: 'list_events', q: Q_NOV };
+    const old = await runOld(world, (svc) => callOld(svc, call));
+    const neu = await runNew(world, call);
+    expect(unmarked(neu.tl)).toEqual(old.tl);   // the same requests and the same expansion_limit line
+    expect((neu.value as { skipped?: number }).skipped).toBe(1);
+    const ids = (v: unknown): Set<string> => new Set((v as { items: { eventId: string }[] }).items.map((i) => i.eventId));
+    const hostile = [...ids(neu.value)].filter((id) => !ids(old.value).has(id));
+    expect(hostile.length).toBeGreaterThan(0);   // events of the later calendars, which the old cap had dropped
+  }, 60_000);
+
+  it('a minutely series inside its budget is cut at the per-event cap, logged and counted', async () => {
+    const MINUTELY = vcal(['BEGIN:VEVENT', 'UID:MIN-1', 'DTSTAMP:20261101T080000Z', 'SUMMARY:Spam', 'DTSTART:20261110T090000Z', 'DTEND:20261110T090100Z',
+      'RRULE:FREQ=MINUTELY;COUNT=4000', 'END:VEVENT']);
+    const r = await runNew(w({ queries: { ...QUERIES, [CAL.home]: ms(evXml(ev(CAL.home, 'min.ics'), MINUTELY, '"m"'), evXml(P, PLAIN)) } }), { tool: 'list_events', q: Q_NOV });
+    expect((r.value as { skipped?: number }).skipped).toBe(1);
+    expect(r.tl.filter((l) => l.includes('instance_limit'))).toEqual([`L warn upstream ${JSON.stringify({ cid: CID, upstream: 'caldav', reason: 'instance_limit', count: 1 })}`]);
+  }, 60_000);
 
   it('the next page by the first page\'s cursor: the same offset, items and cursor bytes', async () => {
     const first = await compare(w(), { tool: 'list_events', q: { ...Q_NOV, limit: 7 } });
@@ -1367,7 +1393,7 @@ describe('rule (g): the listing\'s queries, skips and order', () => {
     expect(r.tl.filter((l) => l.startsWith('L '))).toEqual([
       line('ical_skipped', 1), line('expansion_limit', 1), line('series_skipped:rrule_multiple', 1), line('vtimezone_unsafe', 2),
     ]);
-    expect((r.value as { skipped?: number }).skipped).toBe(2);
+    expect((r.value as { skipped?: number }).skipped).toBe(3);   // the unreadable event counts too
   });
 });
 

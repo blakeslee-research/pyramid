@@ -719,6 +719,8 @@ export interface MailFilterAccountView {
   /** Today's AI checks of this account and times a message of it was withheld; null: could not be read. */
   aiUsed: number | null;
   withheld: number | null;
+  /** How many of those could not be checked (the AI was unavailable, for example), rather than hidden; null: could not be read. */
+  unchecked: number | null;
 }
 
 /** A built-in category as the page offers it. */

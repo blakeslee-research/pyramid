@@ -102,7 +102,7 @@ export function overviewPage(v: OverviewView, nonce: string): string {
   const kill = `<div class="tile" id="tile-kill"><div class="k">Kill switch</div>
 <div class="v">${onOff(c.killSwitch, 'ON', 'off')}</div>
 <div class="muted">${c.killSwitch ? '/mcp and /token answer 503.' : 'Claude can reach this bridge.'}</div>
-${c.killSwitch ? actionForm(v, 'kill-off', 'Turn off') : actionForm(v, 'kill-on', 'Turn ON', { confirm: 'Turn the kill switch on? /mcp and /token will answer 503.' })}</div>`;
+${c.killSwitch ? actionForm(v, 'kill-off', 'Turn off', { passkey: true }) : actionForm(v, 'kill-on', 'Turn ON', { confirm: 'Turn the kill switch on? /mcp and /token will answer 503.' })}</div>`;
 
   const circuit = `<div class="tile" id="tile-circuit"><div class="k">iCloud circuit breaker</div>
 <div class="v">${c.circuit.open ? '<span class="on">OPEN</span>' : '<span class="off">closed</span>'}</div>

@@ -70,7 +70,7 @@ Source of the **Expected** results: the route table and the edge guard in the de
   - Observed: ______________________________
 
 - [ ] **2.2 Enroll a second passkey**
-  - **Do:** on the Security page (`/owner/security`), **Add a passkey** on a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
+  - **Do:** on the Security page (`/owner/security`), **Add a passkey**, confirm with the passkey you already have, then click **Create the new passkey** and use a different authenticator. Then **Sign out** and sign in again with each passkey in turn.
   - **Expected:** both sign in; the Security page lists two passkeys, each with a **Delete** button, and the one-passkey warning is gone. With only one passkey there is no **Delete** button.
   - **If it fails:** keep one working passkey; delete nothing until both work.
   - Observed: ______________________________
@@ -336,7 +336,7 @@ Use a test calendar, and a second calendar that you share with another person or
        ```
 
     3. Ask Claude to list events for January 2026 (`calendar_list_events`), then to get that event for one instance (`calendar_get_event` with its `eventId` and `recurrenceId` `2026-01-01T09:00:00Z`), then to delete the whole event (`calendar_delete_event`, scope `all`).
-  - **Expected:** step 1 is refused with `invalid_input`, field `rrule`, and nothing is created. In step 3 the listing works and returns your other events; the imported event appears **once**, with `recurrenceUnexpanded: true`; the page has `skipped: 1` and a `note` saying recurring events could not be expanded safely. The single-instance request returns `unsupported`, reason `recurrence_unsafe`. The scope-`all` delete succeeds (with a backup).
+  - **Expected:** step 1 is refused with `invalid_input`, field `rrule`, and nothing is created. In step 3 the listing works and returns your other events; the imported event appears **once**, with `recurrenceUnexpanded: true`; the page has `skipped: 1` and a `note` saying that 1 event could not be read or fully expanded. The single-instance request returns `unsupported`, reason `recurrence_unsafe`. The scope-`all` delete succeeds (with a backup).
   - **If it fails:** a listing that times out or fails with `internal`, or a Worker error in the logs: delete the event in Apple Calendar at once and report. (If Apple Calendar itself refuses to import the file, record that; the read-side check then cannot be done this way.)
   - Observed: ______________________________
 

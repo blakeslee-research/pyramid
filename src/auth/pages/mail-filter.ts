@@ -78,7 +78,7 @@ export const DEFAULTS_HINT = 'These apply to every account that has no settings 
 export const USES_DEFAULTS_TEXT = 'This account has no settings of its own: it uses the settings for all accounts, shown below. Give it its own settings to change only this account; they start as a copy, so nothing changes until you change something. After that, changes to the settings for all accounts no longer reach this account.';
 /** USES_DEFAULTS_TEXT's place while nothing can be changed. */
 export const USES_DEFAULTS_SHOWN_TEXT = 'This account has no settings of its own: it uses the settings for all accounts, shown below.';
-export const WITHHELD_HEADING = 'Times a message was withheld today (hidden, or could not be checked)';
+export const WITHHELD_HEADING = 'Times a message was kept from Claude today';
 
 export const MODE_TEXTS: Readonly<Record<'block' | 'allow', string>> = Object.freeze({
   block: 'Claude sees everything except what the filter catches',
@@ -171,6 +171,15 @@ function honestNotes(): string {
 </div>`;
 }
 
+/** Hidden and could-not-be-checked apart, so that an outage never looks like the filter at work. */
+function withheldCell(a: MailFilterAccountView): string {
+  const total = `<span data-withheld="${esc(a.id)}">${count(a.withheld)}</span>`;
+  if (a.withheld === null || a.withheld === 0) return total;
+  if (a.unchecked === null) return `${total} <span class="muted">(hidden, or could not be checked)</span>`;
+  const unchecked = `<span data-unchecked="${esc(a.id)}">${count(a.unchecked)}</span> could not be checked`;
+  return `${total}: ${count(Math.max(0, a.withheld - a.unchecked))} hidden, ${a.unchecked > 0 ? `<strong>${unchecked}</strong>` : unchecked}`;
+}
+
 function accountsSection(v: MailFilterPageView): string {
   if (v.accounts === null) return `<p class="warn" id="filter-accounts-unavailable">${esc(ACCOUNTS_UNKNOWN_TEXT)}</p>`;
   const link = (target: string, label: string): string => target === v.target
@@ -180,7 +189,7 @@ function accountsSection(v: MailFilterPageView): string {
     `${esc(a.label)} <span class="muted mono">${esc(a.id)}</span>`,
     `${a.state === 'on' ? badge('ok', 'Filter on') : badge('off', 'No filter')} <span data-summary="${esc(a.id)}">${esc(a.summary)}</span> <span class="muted">${esc(a.own ? '(its own settings)' : '(the settings for all accounts)')}</span>`,
     `<span data-ai-used="${esc(a.id)}">${count(a.aiUsed)}</span>`,
-    `<span data-withheld="${esc(a.id)}">${count(a.withheld)}</span>`,
+    withheldCell(a),
     link(a.id, v.switchedOff === true ? 'Show' : 'Change'),
   ]);
   const list = v.accounts.length === 0

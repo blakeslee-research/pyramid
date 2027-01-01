@@ -28,7 +28,9 @@ export interface AppDeps {
  * token's grant passed its checks; null before that, and in tests without a front (cursor grant key `g:none`). Optional
  * in the type so scopes built before D6b (tests) stay valid: absent reads as null.
  */
-export interface RequestScope { correlationId: string; startedAt: number; clientIp: string | null; control?: ControlState; grantId?: string | null }
+export interface RequestScope { correlationId: string; startedAt: number; clientIp: string | null; control?: ControlState; grantId?: string | null;
+  /** POST /token only: the answer of the address group's spent rate limit, kept until the token guard knows whose request it is. */
+  tokenLimited?: Response }
 export interface ServiceContext {
   correlationId: string; deadlineAt: number; signal: AbortSignal; log: Logger;
   /** What the mail filter tells the tool layer about this call: per account, how many messages it could not judge (they are

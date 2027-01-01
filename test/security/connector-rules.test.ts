@@ -2867,7 +2867,7 @@ const IMPORT_PINS: Readonly<Record<string, Record<string, string[]>>> = {
       'folderUrlPart', 'headerListOf', 'isGraphId', 'isJsonObject', 'isSkip', 'isSkipToken', 'isoOrNull', 'keptHeaders', 'listedLocal',
       'messageDescribePath', 'messageFlagsPath', 'messageFullPath', 'messageMetaPath', 'messageMovePath', 'messageRawPath', 'moveBody', 'moveDestinationOf',
       'pageTokenOf', 'parseJsonObject', 'rawAddressOf', 'rawAddressesOf', 'rebuiltPagePath', 'roleKeyword', 'searchPath', 'sizeOf', 'strOrNull',
-      'wellKnownName', 'wellKnownPath',
+      'unsearchableTerm', 'wellKnownName', 'wellKnownPath',
     ],
     'value src/protocols/mime/parse': ['isFullParse'],
   },

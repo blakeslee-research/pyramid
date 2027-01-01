@@ -659,8 +659,8 @@ describe('the model', () => {
       for (const u of [2, 3, 77]) expect(await failure(get(call(world(mail), policy, o()), u)), `outage ${n} uid ${u}`).toEqual(UNCHECKED);
       if (n > 0) await expect(get(call(world(mail), policy, o()), 1)).resolves.toBeDefined();
     }
-    // An open circuit: the call after the one that failed.
-    await call(world([{ folder: 'INBOX', uid: 8, from: PAL, subject: 'new lamp' }]), policy, { ai: new FakeAi().failAlways('busy') }).conn.search(query('INBOX'), first(5));
+    // An open circuit: the call after the one in which three checks in a row failed.
+    await call(world([8, 9, 10].map((uid) => ({ folder: 'INBOX', uid, from: PAL, subject: `new lamp ${uid}` }))), policy, { ai: new FakeAi().failAlways('busy') }).conn.search(query('INBOX'), first(5));
     for (const u of [2, 3, 77]) expect(await failure(get(call(world(mail), policy, { ai: FakeAi.forbidden(), state }), u))).toEqual(UNCHECKED);
   });
 });

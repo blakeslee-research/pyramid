@@ -246,6 +246,11 @@ function ensureVtimezone(root: ICAL.Component, tz: string, startMs: number): voi
 /** Replaces property `name` with the normalized time (TZID parameter for zoned times, VALUE=DATE for dates). */
 function setNormTime(root: ICAL.Component, ev: ICAL.Component, name: string, n: NormTime): void {
   ev.removeAllProperties(name);
+  addNormTime(root, ev, name, n);
+}
+
+/** Adds one property `name` with the normalized time, next to any existing one. */
+function addNormTime(root: ICAL.Component, ev: ICAL.Component, name: string, n: NormTime): void {
   const p = ev.addPropertyWithValue(name, icalTime(n));
   if (n.kind === 'zoned') {
     if (!isValidTimeZone(n.tz)) throw new BridgeError('invalid_input', { field: 'timeZone' });
@@ -321,14 +326,41 @@ function intList(v: string, min: number, max: number, allowNegative: boolean): b
   });
 }
 
+/** The instant (ms) of the last second of a calendar day, in the zone an event takes place in. */
+type DayEnd = (year: number, month: number, day: number) => number;
+
+/** `YYYYMMDDTHHMMSSZ` for an instant. */
+function basicUtc(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/[-:]/g, '');
+}
+
+const DAY_LAST = { hour: 23, minute: 59, second: 59 } as const;
+
+/** The day end for a start given by the client: its zone, or for a dateTime with an offset and no zone that offset. */
+function dayEndOfInput(raw: EventTimeIn, n: NormTime, ownerTz: string): DayEnd {
+  if (n.kind === 'zoned') return (year, month, day) => localToUtcMs(n.tz, { year, month, day, ...DAY_LAST });
+  if (n.kind === 'date') return (year, month, day) => localToUtcMs(ownerTz, { year, month, day, ...DAY_LAST });
+  const o = raw as { dateTime: string; timeZone?: string | null };
+  const off = o.timeZone === undefined || o.timeZone === null ? /([+-])(\d{2}):(\d{2})$/.exec(o.dateTime) : null;
+  const offMs = off === null ? 0 : (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3])) * 60_000;
+  return (year, month, day) => Date.UTC(year, month - 1, day, 23, 59, 59) - offMs;
+}
+
+/** The day end for a start read from a stored event: its own zone (the owner's for a floating one). */
+function dayEndOfStored(t: ICAL.Time, ownerTz: string): DayEnd {
+  return (year, month, day) => toUtcMs(ICAL.Time.fromData({ year, month, day, ...DAY_LAST, isDate: false }, t.zone), ownerTz);
+}
+
 /**
  * §9.7 RRULE input: FREQ DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL ≤ 365, COUNT ≤ 1000, UNTIL, BYDAY, BYMONTHDAY, BYMONTH,
  * BYSETPOS, WKST; anything else → invalid_input{field:'rrule'}. UNTIL is coerced to the DTSTART kind
- * (a date for all-day events, UTC for timed ones). Returns the parsed ical.js Recur.
+ * (a date for all-day events, UTC for timed ones): a date-only UNTIL of a timed event includes that whole day where the
+ * event takes place, so `dayEnd` gives the instant of its last second (without it: the day in UTC). Returns the parsed
+ * ical.js Recur.
  * D-1: also refused are rules ical.js 2.2.1 would evaluate differently from what they say, and rules that can never
  * produce an occurrence from any start (rrule-safety.ts); the start-specific check is `assertSeriesSafe`.
  */
-export function validateRrule(input: unknown, allDay: boolean): ICAL.Recur {
+export function validateRrule(input: unknown, allDay: boolean, dayEnd?: DayEnd): ICAL.Recur {
   const bad = (): never => { throw new BridgeError('invalid_input', { field: 'rrule' }); };
   if (typeof input !== 'string' || input.length === 0 || input.length > 300) return bad();
   const s = input.trim().replace(/^RRULE:/i, '');
@@ -354,7 +386,11 @@ export function validateRrule(input: unknown, allDay: boolean): ICAL.Recur {
     const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z)?$/.exec(until);
     if (m === null || !validDate(Number(m[1]), Number(m[2]), Number(m[3]))) return bad();
     if (m[4] !== undefined && (Number(m[4]) > 23 || Number(m[5]) > 59 || Number(m[6]) > 59)) return bad();
-    until = allDay ? until.slice(0, 8) : (m[4] === undefined ? `${until}T235959Z` : until);
+    if (allDay) until = until.slice(0, 8);
+    else if (m[4] === undefined) {
+      const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      until = basicUtc(dayEnd === undefined ? Date.UTC(y, mo - 1, d, 23, 59, 59) : dayEnd(y, mo, d));
+    }
     parts.set('UNTIL', until);
   }
   const byday = parts.get('BYDAY');
@@ -429,12 +465,23 @@ function normalizeAttendees(list: unknown): { emails: string[]; names: Map<strin
   return { emails, names };
 }
 
+const KEPT_ROLES = ['REQ-PARTICIPANT', 'OPT-PARTICIPANT', 'NON-PARTICIPANT', 'CHAIR'] as const;
+const KEPT_PARTSTATS = ['NEEDS-ACTION', 'ACCEPTED', 'DECLINED', 'TENTATIVE'] as const;
+const GUESTS_KEPT_HINT = 'Someone in attendees is not on the owner\'s allowlist, so nothing was changed and the event keeps the guests it has. '
+  + 'Leave that person out, or ask the owner to add them to the allowlist or invite them from Apple Calendar.';
+
 /**
  * Writes the participants of a §6.9 rule-2 decision onto `ev` (after removing any existing ones):
  * allow → `ORGANIZER:mailto:<MAIL_ADDRESS>` (no CN) plus one ATTENDEE each; stripped/none → none.
+ * A guest who was on `ev` already keeps their reply, role and name: the list names who is invited, not who starts again.
  * Returns the participant set written.
  */
 function writeNewParticipants(ev: ICAL.Component, gate: AttendeeGate, names: Map<string, string | null>, organizer: string | null): Set<string> {
+  const before = new Map<string, ICAL.Property>();
+  for (const p of ev.getAllProperties('attendee')) {
+    const n = normalizeAddress(rawValue(p));
+    if (n !== null && !before.has(n)) before.set(n, p);
+  }
   ev.removeAllProperties('organizer');
   ev.removeAllProperties('attendee');
   if (gate.decision !== 'allow') return new Set();
@@ -445,11 +492,21 @@ function writeNewParticipants(ev: ICAL.Component, gate: AttendeeGate, names: Map
     const n = normalizeAddress(addr);
     if (n === null) throw new BridgeError('internal');
     const p = ev.addPropertyWithValue('attendee', `mailto:${n}`);
-    const cn = sanitizeParam(names.get(n) ?? null);
+    const old = before.get(n);
+    const kept = (name: string): string | null => {
+      const v = old?.getParameter(name);
+      return typeof v === 'string' ? sanitizeParam(v) : null;
+    };
+    const cn = sanitizeParam(names.get(n) ?? null) ?? kept('cn');
     if (cn !== null) p.setParameter('cn', cn);
-    p.setParameter('role', 'REQ-PARTICIPANT');
-    p.setParameter('partstat', 'NEEDS-ACTION');
-    p.setParameter('rsvp', 'TRUE');
+    const token = (name: string, allowed: readonly string[], otherwise: string): string => {
+      const v = kept(name)?.toUpperCase();
+      return v !== undefined && allowed.includes(v) ? v : otherwise;
+    };
+    p.setParameter('role', token('role', KEPT_ROLES, 'REQ-PARTICIPANT'));
+    const partstat = token('partstat', KEPT_PARTSTATS, 'NEEDS-ACTION');
+    p.setParameter('partstat', partstat);
+    if (partstat === 'NEEDS-ACTION') p.setParameter('rsvp', 'TRUE');
     set.add(n);
   }
   return set;
@@ -508,7 +565,7 @@ export function buildNewEvent(i: CreateFields, ctx: BuildContext): BuiltEvent {
   const startIn = parseTimeIn(i.start, tz, 'start');
   const endIn = parseTimeIn(i.end, tz, 'end');
   checkOrder(startIn, endIn);
-  const rrule = i.rrule === undefined || i.rrule === null ? null : validateRrule(i.rrule, startIn.kind === 'date');
+  const rrule = i.rrule === undefined || i.rrule === null ? null : validateRrule(i.rrule, startIn.kind === 'date', dayEndOfInput(i.start, startIn, tz));
   const recurring = rrule !== null;
   const start = writeForm(startIn, recurring);
   const end = writeForm(endIn, recurring);
@@ -621,15 +678,25 @@ function normFromIcal(t: ICAL.Time, ownerTz: string): NormTime | null {
   return null;
 }
 
+/** Times to apply, already in the terms of the VEVENT they are applied to. */
+interface NewTimes { readonly start: NormTime | null; readonly end: NormTime | null }
+
+function timesIn(changes: EventFields, ownerTz: string): NewTimes {
+  return {
+    start: changes.start === undefined ? null : parseTimeIn(changes.start, ownerTz, 'start'),
+    end: changes.end === undefined ? null : parseTimeIn(changes.end, ownerTz, 'end'),
+  };
+}
+
 /** Applies start/end changes to one VEVENT (duration kept when only the start moves). */
-function applyTimes(st: EditState, ev: ICAL.Component, changes: EventFields, ownerTz: string, recurring: boolean): void {
-  if (changes.start === undefined && changes.end === undefined) return;
+function applyTimes(st: EditState, ev: ICAL.Component, times: NewTimes, ownerTz: string, recurring: boolean): void {
+  if (times.start === null && times.end === null) return;
   const e = new ICAL.Event(ev);
   const oldS = e.startDate;
   const oldE = e.endDate ?? oldS;
   if (oldS === null || oldS === undefined) throw new BridgeError('upstream_unavailable', { reason: 'ical_invalid' });
-  const newS = changes.start === undefined ? null : writeForm(parseTimeIn(changes.start, ownerTz, 'start'), recurring);
-  let newE = changes.end === undefined ? null : writeForm(parseTimeIn(changes.end, ownerTz, 'end'), recurring);
+  const newS = times.start === null ? null : writeForm(times.start, recurring);
+  let newE = times.end === null ? null : writeForm(times.end, recurring);
   const hasDuration = ev.hasProperty('duration') && !ev.hasProperty('dtend');
 
   if (newS !== null && newE === null && !hasDuration) {
@@ -659,6 +726,145 @@ function applyTimes(st: EditState, ev: ICAL.Component, changes: EventFields, own
     ev.removeAllProperties('duration');
     setNormTime(st.root, ev, 'dtend', newE);
   }
+}
+
+// ----- moving a whole series -----
+
+const SERIES_START_HINT = 'These times are on another date than the first occurrence of the series, so applying them to the whole series would '
+  + 'drop or add occurrences. Give recurrenceId too: the occurrence that start and end describe. The whole series then moves by the same amount.';
+const SERIES_RULE_HINT = 'This moves the series to another day, but its repeat rule names days. Give the new rrule in the same change.';
+const SERIES_KIND_HINT = 'This series has changed or cancelled occurrences, which cannot be carried over between all-day and timed. '
+  + 'Ask the owner to make this change in Apple Calendar.';
+
+/** A wall-clock time as if it were UTC: differences of these are wall-clock differences, whatever the zones. */
+function wallMs(w: { year: number; month: number; day: number; hour: number; minute: number; second: number }): number {
+  return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
+}
+
+const normWall = (n: NormTime): number => (n.kind === 'date' ? Date.UTC(n.year, n.month - 1, n.day) : n.kind === 'utc' ? n.ms : wallMs(n.wall));
+
+/** The wall time `ms` (wallMs form) written the way `like` is: a date, UTC, or its zone. */
+function atWall(like: NormTime, ms: number, ownerTz: string): NormTime {
+  const wall = wallFromMs(ms);
+  if (like.kind === 'utc') return { kind: 'utc', ms };
+  if (like.kind === 'zoned') return { kind: 'zoned', tz: like.tz, wall, ms: localToUtcMs(like.tz, wall) };
+  const { year, month, day } = wall;
+  return { kind: 'date', year, month, day, ms: localToUtcMs(ownerTz, { year, month, day, hour: 0, minute: 0, second: 0 }) };
+}
+
+/** A stored time's wall clock in the zone of the series (`first`, the old DTSTART), in wallMs form. */
+function seriesWall(t: ICAL.Time, first: ICAL.Time, ownerTz: string): number {
+  if (t.isDate) return Date.UTC(t.year, t.month - 1, t.day);
+  if (first.isDate || t.zone === first.zone || (isFloating(t) && isFloating(first))) return wallMs(wallOf(t));
+  const ms = toUtcMs(t, ownerTz);
+  if (isUtc(first)) return ms;
+  if (isFloating(first)) return wallMs(wallFields(ownerTz, ms));
+  return wallMs(wallOf(ICAL.Time.fromData({ ...wallFromMs(ms), isDate: false }, ICAL.Timezone.utcTimezone).convertToZone(first.zone)));
+}
+
+/** The IANA zone a stored time is in, or null. */
+function ianaZone(t: ICAL.Time): string | null {
+  const id = t.zone?.tzid;
+  return !t.isDate && !isFloating(t) && !isUtc(t) && typeof id === 'string' && isValidTimeZone(id) ? id : null;
+}
+
+/**
+ * Scope `all` with new times on a series. Returns the master's new start and end, and moves what is tied to the old start
+ * along with it by the same wall-clock amount: EXDATEs, RDATEs, the RECURRENCE-ID of every changed occurrence (and its
+ * times, unless that occurrence had been moved by itself), and the rule's UNTIL when the rule stays. Without this a
+ * cancelled occurrence comes back and a changed one is lost, because both are found by their original start.
+ *
+ * `recurrenceId` names the occurrence that the given times describe (a listing shows occurrences, not the series' first
+ * start). Without it the times are the first occurrence's, and another start DATE is refused: it would silently drop every
+ * earlier occurrence. Edits nothing when it throws before the last step.
+ */
+function moveSeries(st: EditState, master: ICAL.Component, overrides: ICAL.Component[], given: NewTimes, ruleChanges: boolean,
+  recurrenceId: string | undefined, ownerTz: string): NewTimes {
+  if (given.start === null && given.end === null) return given;
+  const { root } = st;
+  const event = new ICAL.Event(master);
+  const first = event.startDate;
+  if (first === null || first === undefined) throw new BridgeError('upstream_unavailable', { reason: 'ical_invalid' });
+  // A time given as an instant stays in the zone of the series: in UTC the series would drift when the clocks change.
+  const zone = ianaZone(first);
+  const inZone = (n: NormTime | null): NormTime | null =>
+    (n !== null && n.kind === 'utc' && zone !== null ? { kind: 'zoned', tz: zone, ms: n.ms, wall: wallFields(zone, n.ms) } : n);
+  let start = inZone(given.start);
+  let end = inZone(given.end);
+  const firstWall = wallMs(wallOf(first));
+  const dayOf = (ms: number): number => Math.floor(ms / DAY_MS);
+
+  if (recurrenceId !== undefined) {
+    const occ = findInstance(root, recurrenceId, ownerTz);
+    if (occ === null) throw new BridgeError('not_found');
+    const rebase = (n: NormTime | null, field: 'start' | 'end'): NormTime | null => {
+      if (n === null) return null;
+      // Another kind (all-day or timed) has no time to measure from: only the day moves.
+      if ((n.kind === 'date') !== first.isDate) return atWall(n, normWall(n) + (dayOf(firstWall) - dayOf(wallMs(wallOf(occ.start)))) * DAY_MS, ownerTz);
+      const from = wallMs(wallOf(field === 'start' ? occ.start : occ.end));
+      const to = field === 'start' ? firstWall : wallMs(wallOf(event.endDate ?? first));
+      return atWall(n, to + (normWall(n) - from), ownerTz);
+    };
+    start = rebase(start, 'start');
+    end = rebase(end, 'end');
+  }
+  if (start === null) return { start, end };
+
+  const delta = normWall(start) - firstWall;
+  const days = dayOf(normWall(start)) - dayOf(firstWall);
+  if (days !== 0 && recurrenceId === undefined) throw new BridgeError('invalid_input', { field: 'recurrenceId', hint: SERIES_START_HINT });
+
+  const rule = master.getFirstPropertyValue('rrule');
+  if (days !== 0 && !ruleChanges && rule instanceof ICAL.Recur) {
+    const by = Object.keys(rule.parts as Record<string, unknown>);
+    const wholeWeeks = days % 7 === 0 && rule.freq === 'WEEKLY' && by.every((k) => k === 'BYDAY');
+    if (by.length > 0 && !wholeWeeks) throw new BridgeError('invalid_input', { field: 'rrule', hint: SERIES_RULE_HINT });
+  }
+
+  const dated = ['exdate', 'rdate'] as const;
+  const hasExceptions = overrides.length > 0 || dated.some((n) => master.hasProperty(n));
+  const kindChanges = (start.kind === 'date') !== first.isDate;
+  if (kindChanges && hasExceptions) throw new BridgeError('unsupported', { reason: 'series_exceptions', field: 'start', hint: SERIES_KIND_HINT });
+  const newStart = start;
+  if (!kindChanges && (delta !== 0 || (newStart.kind === 'zoned' ? newStart.tz !== zone : newStart.kind === 'utc' && !isUtc(first)))) {
+    /** The moved form of a stored time: a plain date moves by whole days and stays a date. */
+    const moved = (t: ICAL.Time): NormTime => (t.isDate
+      ? atWall({ kind: 'date', year: t.year, month: t.month, day: t.day, ms: 0 }, seriesWall(t, first, ownerTz) + days * DAY_MS, ownerTz)
+      : atWall(newStart, seriesWall(t, first, ownerTz) + delta, ownerTz));
+    const lists = dated.map((name) => ({ name, values: master.getAllProperties(name).flatMap((p) => p.getValues() as unknown[]) }));
+    if (lists.some((l) => l.values.some((v) => !(v instanceof ICAL.Time)))) throw new BridgeError('unsupported', { reason: 'series_exceptions', field: 'start' });
+    for (const l of lists) {
+      if (l.values.length === 0) continue;
+      const next = (l.values as ICAL.Time[]).map(moved);
+      master.removeAllProperties(l.name);
+      for (const n of next) addNormTime(root, master, l.name, n);
+    }
+    for (const ov of overrides) {
+      const rid = ov.getFirstPropertyValue('recurrence-id');
+      if (!(rid instanceof ICAL.Time)) continue;
+      const e = new ICAL.Event(ov);
+      const [s, t] = [e.startDate, ov.getFirstPropertyValue('dtend')];
+      const inPlace = s !== null && s !== undefined && s.isDate === rid.isDate && seriesWall(s, first, ownerTz) === seriesWall(rid, first, ownerTz);
+      const next = { rid: moved(rid), s: inPlace ? moved(s) : null, t: inPlace && t instanceof ICAL.Time ? moved(t) : null };
+      st.touched.add(ov);
+      const range = ov.getFirstProperty('recurrence-id')?.getParameter('range');
+      setNormTime(root, ov, 'recurrence-id', next.rid);
+      if (typeof range === 'string') ov.getFirstProperty('recurrence-id')!.setParameter('range', range);
+      if (next.s !== null) setNormTime(root, ov, 'dtstart', next.s);
+      if (next.t !== null) setNormTime(root, ov, 'dtend', next.t);
+    }
+    if (!ruleChanges && rule instanceof ICAL.Recur && rule.until instanceof ICAL.Time) {
+      const u = rule.until;
+      const n = u.isDate ? moved(u) : ((): NormTime => {
+        const at = atWall(newStart, seriesWall(u, first, ownerTz) + delta, ownerTz);
+        return isUtc(u) ? { kind: 'utc', ms: at.ms } : at;
+      })();
+      const r = rule.clone();
+      r.until = icalTime(n);
+      master.updatePropertyWithValue('rrule', r);
+    }
+  }
+  return { start, end };
 }
 
 function applyScalarFields(ev: ICAL.Component, changes: EventFields): void {
@@ -719,6 +925,7 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
       if (master === null) throw new BridgeError('invalid_input', { field: 'scope' });
       primary = master;
       attendeeTargets = [master, ...overrides];
+      let newRule: ICAL.Recur | null = null;
       if (changes.rrule !== undefined) {
         const startKindDate = changes.start !== undefined ? 'date' in (changes.start as object) : (new ICAL.Event(master).startDate?.isDate ?? false);
         if (changes.rrule === null) {
@@ -726,10 +933,17 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
           for (const ov of overrides) root.removeSubcomponent(ov);
           attendeeTargets = [master];
         } else {
-          master.updatePropertyWithValue('rrule', validateRrule(changes.rrule, startKindDate));
+          const first = master.getFirstPropertyValue('dtstart');
+          const dayEnd = changes.start !== undefined ? dayEndOfInput(changes.start, parseTimeIn(changes.start, ownerTz, 'start'), ownerTz)
+            : first instanceof ICAL.Time ? dayEndOfStored(first, ownerTz) : undefined;
+          newRule = validateRrule(changes.rrule, startKindDate, dayEnd);
         }
       }
-      applyTimes(st, master, changes, ownerTz, recurring || (changes.rrule !== undefined && changes.rrule !== null));
+      let times = timesIn(changes, ownerTz);
+      // A series that stays one is moved as a whole, with its exceptions (the rule as it was: moveSeries reads it).
+      if (recurring && changes.rrule !== null) times = moveSeries(st, master, overrides, times, newRule !== null, req.recurrenceId, ownerTz);
+      if (newRule !== null) master.updatePropertyWithValue('rrule', newRule);
+      applyTimes(st, master, times, ownerTz, recurring || newRule !== null);
       // D-1: a new rule, or a new start for an existing rule, must still be expandable (the start can change that).
       if ((changes.rrule !== undefined && changes.rrule !== null) || changes.start !== undefined) assertSeriesSafe(master);
     } else {
@@ -738,13 +952,17 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
       primary = instanceTarget(st, master, req.recurrenceId, ownerTz);
       attendeeTargets = [primary];
       rid = req.recurrenceId;
-      applyTimes(st, primary, changes, ownerTz, true);
+      applyTimes(st, primary, timesIn(changes, ownerTz), ownerTz, true);
     }
     applyScalarFields(primary, changes);
     st.touched.add(primary);
     if (changes.attendees !== undefined) {
       const { emails, names } = normalizeAttendees(changes.attendees);
       gate = decideNewAttendeesFor(ctx.gate, emails);
+      // Leaving everybody out is right for an event without guests; on one that has them it would uninvite them all.
+      if (gate.decision === 'stripped' && existing.decision === 'allow' && existing.attendees.length > 0) {
+        throw new BridgeError('gate_refused', { reason: 'participants_not_allowlisted', field: 'attendees', hint: GUESTS_KEPT_HINT });
+      }
       for (const t of attendeeTargets) {
         st.replaced.set(t, writeNewParticipants(t, gate, names, ctx.cfg.mail?.address ?? null));
         st.touched.add(t);

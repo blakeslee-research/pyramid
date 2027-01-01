@@ -4,7 +4,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../../../src/core/crypto';
 import {
-  __closeCircuitForTest, CIRCUIT_OPEN_MS, circuitReason, clefRequest, createClassifier, MALFORMED_IN_A_ROW, noteResult, PROMPT_VERSION,
+  __closeCircuitForTest, CIRCUIT_OPEN_MS, circuitReason, clefRequest, createClassifier, FAILURES_IN_A_ROW, noteResult, PROMPT_VERSION,
 } from '../../../../src/gateway/mail-filter/classifier';
 import type {
   CategoryId, ClassifyFailure, ClassifyInput, ClassifyResult, FilterPolicy, MailFilterRuntime, ModelJudge, Verdict,
@@ -83,9 +83,9 @@ describe('A2: the limits are per request, not per account', () => {
 describe('A3: answers that changed shape open the circuit', () => {
   const T = Date.UTC(2026, 10, 11, 12, 0, 0);
 
-  // Guards classifier.ts noteResult(): `malformedRun < malformedLimit`.
+  // Guards classifier.ts noteResult(): `failedRun >= failureLimit`.
   it('opens at the third malformed answer in a row, and at once on the next one after it has closed', () => {
-    expect(MALFORMED_IN_A_ROW).toBe(3);
+    expect(FAILURES_IN_A_ROW).toBe(3);
     noteResult(failed('malformed'), T);
     noteResult(failed('malformed'), T);
     expect(circuitReason(T)).toBe(null);
@@ -95,7 +95,7 @@ describe('A3: answers that changed shape open the circuit', () => {
     expect(circuitReason(T + CIRCUIT_OPEN_MS)).toBe('circuit');
   });
 
-  // Guards classifier.ts noteResult(): `malformedRun = 0` on scores.
+  // Guards classifier.ts noteResult(): `failedRun = 0` on scores.
   it('a well-formed answer starts the count again', () => {
     for (let i = 0; i < 4; i++) {
       noteResult(failed('malformed'), T);
@@ -112,6 +112,38 @@ describe('A3: answers that changed shape open the circuit', () => {
     expect([count(out, 'undecided:malformed'), count(out, 'undecided:circuit')]).toEqual([JUDGE_CONCURRENCY, 20 - JUDGE_CONCURRENCY]);
     expect(w.state.quotaUsed('mf-classify@g', 'utc-day')).toBe(JUDGE_CONCURRENCY);
     expect(await judge(request(w)).unavailable()).toBe('circuit');
+  });
+});
+
+describe('one slow check is not an outage', () => {
+  // Guards classifier.ts noteResult(): a circuit that opened on the first failure withheld every other unchecked message for 30 s.
+  it('one timed-out, busy or failed call leaves its own message undecided and the rest are judged', async () => {
+    for (const reason of ['timeout', 'busy', 'model'] as const) {
+      __closeCircuitForTest();
+      const w = world();
+      const inner = createClassifier(w.ai, 'clef-flash')!;
+      let first = true;
+      const classifier = {
+        id: inner.id,
+        classify: async (...a: Parameters<typeof inner.classify>): Promise<ClassifyResult> => {
+          if (!first) return inner.classify(...a);
+          first = false;
+          return failed(reason);
+        },
+      };
+      const runtime = { ...request(w), classifier };
+      const out = kinds(await judge(runtime).judge(inputs('m', 20)));
+      expect([count(out, `undecided:${reason}`), count(out, 'visible')], reason).toEqual([1, 19]);
+      // The next request asks about that message again, and about no other.
+      const again = judge({ ...request(w), classifier });
+      expect(await again.unavailable(), reason).toBe(null);
+    }
+  });
+
+  it('failures that are not in a row never open the circuit', () => {
+    const T = Date.UTC(2026, 10, 11, 12, 0, 0);
+    for (let i = 0; i < 5; i++) for (const r of [failed('timeout'), failed('busy'), good]) noteResult(r, T);
+    expect(circuitReason(T)).toBe(null);
   });
 });
 

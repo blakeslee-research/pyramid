@@ -23,8 +23,10 @@ export type MailRemoveTarget = 'archive' | 'trash';
 export interface LockoutStatus { locked: boolean; retryAfterSec: number; failures: number }
 export interface StoredCredential { id: string; publicKey: Uint8Array; counter: number; transports: string[]; name: string; createdAt: number; lastUsedAt: number | null }
 export interface EnrollmentState { hasCredentials: boolean; consumedSetupHash: string | null; webauthnUserId: string }
-export type EnrollInput = { mode: 'setup'; setupHash: string; credential: StoredCredential } | { mode: 'add'; credential: StoredCredential };
-export type EnrollOutcome = { ok: true; replaced: number } | { ok: false; reason: 'setup_consumed' | 'duplicate' | 'too_many' };
+export type EnrollInput = { mode: 'setup'; setupHash: string; credential: StoredCredential }
+  // `sessionHash`: the owner session that adds it, which must still exist when it is stored (checked in the same transaction).
+  | { mode: 'add'; credential: StoredCredential; sessionHash?: string };
+export type EnrollOutcome = { ok: true; replaced: number } | { ok: false; reason: 'setup_consumed' | 'duplicate' | 'too_many' | 'no_session' };
 export type LeaseKind = 'imap' | 'smtp';
 export type LeaseResult = { granted: true } | { granted: false; retryAfterMs: number };
 export type QuotaKey = 'send' | 'drafts' | 'mail-updates' | 'mail-trash' | 'calendar-writes' | 'contact-writes' | 'deletes' | 'imap-logins';
@@ -37,11 +39,11 @@ export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
 // Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
 /** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). Since S3
  *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), written by the web tool runner (S4),
- *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` and `mf-withheld@m:<account>` (UTC day only),
+ *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>`, `mf-withheld@m:<account>` and `mf-unchecked@m:<account>` (UTC day only),
  *  accepted with no writer until the mail-filter step. */
 export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`
   | 'web-calls@g' | `web-calls@w:${string}`
-  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}`;
+  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}` | `mf-unchecked@m:${string}`;
 export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}` | `web-minute@w:${string}`;
 /** `imap@<account>`, `smtp@<account>`: a separate lease pool per account. */
 export type AccountLeaseKind = `${LeaseKind}@${string}`;
@@ -128,7 +130,8 @@ export interface BridgeStateApi {
   listCredentials(): Promise<StoredCredential[]>;
   enrollCredential(input: EnrollInput): Promise<EnrollOutcome>; // 'setup': replace all + consume hash + delete sessions + disarm + advance the grants-not-valid-before epoch (every older grant stops working); 'add': one more credential, max 10 creds
   updateCredentialUse(id: string, counter: number): Promise<void>;
-  deleteCredential(id: string): Promise<boolean>;              // false when it is the last credential
+  /** `keepSession`: every other owner session ends with the credential. */
+  deleteCredential(id: string, keepSession?: string): Promise<boolean>;              // false when it is the last credential
   createSession(tokenHash: string, csrfHash: string, ttlSec: number): Promise<void>;
   getSession(tokenHash: string): Promise<{ csrfHash: string; expiresAt: number } | null>;
   deleteSession(tokenHash: string): Promise<void>;

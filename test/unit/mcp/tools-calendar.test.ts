@@ -306,7 +306,7 @@ describe('D-1: recurring events the bridge could not expand are pointed out in p
     const { result } = enveloped(await callTool(h, 'calendar_list_events', range));
     expect(result.skipped).toBe(2);
     expect(result.items[0].recurrenceUnexpanded).toBe(true);
-    expect(result.note).toMatch(/^2 recurring event\(s\) could not be expanded safely/);
+    expect(result.note).toMatch(/^2 event\(s\) could not be read or fully expanded/);
     expect(result.note).toContain('Apple Calendar on a device');
     h.fake.calendar.impl.listEvents = async () => ({ items: [fakeEventInstance({ isRecurring: true, recurrenceUnexpanded: true })], nextCursor: null });
     const flaggedOnly = enveloped(await callTool(h, 'calendar_list_events', range)).result;
@@ -334,8 +334,10 @@ describe('S5a: the texts for an account that is not at Apple', () => {
     for (const kind of ['created', 'updated', 'deleted', 'responded'] as const) {
       expect(explainCalendarWrite(allowed, kind, 'Box', false).outcome, kind).not.toMatch(/will email|notifies the organizer|Apple/);
     }
-    expect(unexpandedNote(0)).toContain('Check recurring events in Apple Calendar on a device.');
-    expect(unexpandedNote(0, 'your calendar app')).toContain('Check recurring events in your calendar app on a device.');
+    expect(unexpandedNote(0)).toContain('Check Apple Calendar on a device.');
+    expect(unexpandedNote(0, 'your calendar app')).toContain('Check your calendar app on a device.');
+    expect(unexpandedNote(2, 'your calendar app')).toContain('2 event(s) could not be read or fully expanded');
+    expect(unexpandedNote(2, 'your calendar app')).not.toContain('Apple');
   });
 
   it('a listing with an item of another account says so; one of iCloud\'s alone does not', () => {
@@ -343,8 +345,8 @@ describe('S5a: the texts for an account that is not at Apple', () => {
     if (spec.targeting !== 'fanout') throw new Error('targeting');
     const note = (accounts: readonly string[], skipped = 0): unknown =>
       spec.summarize!({ items: accounts.map((account) => ({ account, recurrenceUnexpanded: true })), skipped }).note;
-    expect(note(['icloud'])).toContain('in Apple Calendar on a device');
-    expect(note([], 1)).toContain('in Apple Calendar on a device');
-    expect(note(['icloud', 'box'])).toContain('in your calendar app on a device');
+    expect(note(['icloud'])).toContain('Check Apple Calendar on a device');
+    expect(note([], 1)).toContain('Check Apple Calendar on a device');
+    expect(note(['icloud', 'box'])).toContain('Check your calendar app on a device');
   });
 });

@@ -39,13 +39,19 @@ export const MAX_REFERENCES = 20;
 // C0, DEL, C1, plus the Unicode line/paragraph separators (some clients treat them as line breaks).
 const HEADER_CONTROLS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 
+/** Every C0/C1 control (including CR, LF, NUL and TAB) -> space; collapse runs of spaces; trim. No length cap. */
+function cleanHeaderValue(s: string): string {
+  return s.replace(HEADER_CONTROLS_RE, ' ').replace(/ {2,}/g, ' ').trim();
+}
+
 /**
- * Header-value hygiene (s.9.3): every C0/C1 control (including CR, LF, NUL and TAB) -> space; collapse runs of
- * spaces; trim; cap at 998 chars (never splitting a surrogate pair). Applied to every header value from any source.
+ * Header-value hygiene (s.9.3): `cleanHeaderValue`, then a cap at 998 chars (never splitting a surrogate pair). Applied
+ * to every free-text header value from any source. Never to a list of addresses or Message-IDs: a cut there drops
+ * entries and can leave a different, valid address at the end.
  */
 export function sanitizeHeaderValue(s: unknown): string {
   if (typeof s !== 'string') return '';
-  let v = s.replace(HEADER_CONTROLS_RE, ' ').replace(/ {2,}/g, ' ').trim();
+  let v = cleanHeaderValue(s);
   if (v.length > HEADER_VALUE_MAX) {
     let end = HEADER_VALUE_MAX;
     const c = v.charCodeAt(end - 1);
@@ -62,15 +68,25 @@ export function validMessageId(v: unknown): string | null {
   return MESSAGE_ID_RE.test(t) ? t : null;
 }
 
+/** Most characters of a References-style value that are looked at, counted from its end (the newest ids are last). */
+const MESSAGE_ID_LIST_MAX = 65_536;
+
+/** The whitespace-separated tokens of a References-style value; past MESSAGE_ID_LIST_MAX only whole tokens of its end. */
+function idTokens(v: string): string[] {
+  if (v.length <= MESSAGE_ID_LIST_MAX) return cleanHeaderValue(v).split(' ');
+  // The first token of the slice may be the end of a longer one: dropped.
+  return cleanHeaderValue(`x${v.slice(-MESSAGE_ID_LIST_MAX)}`).split(' ').slice(1);
+}
+
 /**
- * Splits a References/In-Reply-To style value into Message-IDs. The value is sanitized first (controls become
- * spaces), then split on whitespace; every token not matching s.9.3 is dropped. Duplicates are removed keeping the
- * last occurrence; the result keeps at most `max` ids (the last ones).
+ * Splits a References/In-Reply-To style value into Message-IDs. Controls become spaces, then the value is split on
+ * whitespace; every token not matching s.9.3 is dropped. An id is never cut. Duplicates are removed keeping the last
+ * occurrence; the result keeps at most `max` ids (the last ones).
  */
 export function validMessageIdList(v: unknown, max: number = MAX_REFERENCES): string[] {
   let tokens: string[];
-  if (Array.isArray(v)) tokens = v.flatMap((x) => (typeof x === 'string' ? sanitizeHeaderValue(x).split(' ') : []));
-  else if (typeof v === 'string') tokens = sanitizeHeaderValue(v).split(' ');
+  if (Array.isArray(v)) tokens = v.flatMap((x) => (typeof x === 'string' ? idTokens(x) : []));
+  else if (typeof v === 'string') tokens = idTokens(v);
   else return [];
   const valid = tokens.filter((t) => MESSAGE_ID_RE.test(t));
   const seen = new Set<string>();
@@ -196,13 +212,13 @@ function fold(prefix: string, tokens: readonly string[]): string {
 /**
  * One complete header field, CRLF-terminated. The name must be one of `HEADER_NAMES`.
  * - `text` (unstructured, e.g. Subject): sanitized; RFC 2047-encoded when `needsEncoding`; folded.
- * - `structured` (addresses, Message-IDs, Date, MIME fields): sanitized; must be printable ASCII (else `internal`);
- *   folded at spaces.
+ * - `structured` (addresses, Message-IDs, Date, MIME fields): controls removed but NEVER cut (a cut list loses recipients
+ *   or ends in another address); must be printable ASCII (else `internal`); folded at spaces.
  * Every produced line is <= 998 octets (asserted).
  */
 export function formatHeader(name: HeaderName, value: string, kind: 'text' | 'structured'): string {
   if (!HEADER_NAME_SET.has(name)) throw new BridgeError('internal');
-  const v = sanitizeHeaderValue(value);
+  const v = kind === 'text' ? sanitizeHeaderValue(value) : cleanHeaderValue(value);
   const prefix = `${name}: `;
   let out: string;
   if (kind === 'text') {
@@ -221,5 +237,8 @@ export function formatHeader(name: HeaderName, value: string, kind: 'text' | 'st
 export function formatAddressHeader(name: 'From' | 'To' | 'Cc' | 'Bcc', addresses: readonly string[]): string {
   const bare = addresses.map((a) => normalizeAddress(a));
   if (bare.length === 0 || bare.some((a) => a === null)) throw new BridgeError('internal');
-  return formatHeader(name, bare.join(', '), 'structured');
+  const out = formatHeader(name, bare.join(', '), 'structured');
+  // The field must name exactly these addresses: REST providers take the recipients from it (src/gateway/rest-send.ts).
+  if (out.slice(name.length + 1).replace(/[\r\n ]/g, '') !== bare.join(',')) throw new BridgeError('internal');
+  return out;
 }

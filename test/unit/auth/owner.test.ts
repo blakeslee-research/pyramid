@@ -27,7 +27,7 @@ import { htmlEscape } from '../../../src/core/http';
 import { FakeState } from '../../fakes/fake-state';
 import { createOwnerSession } from '../../../src/auth/session';
 import {
-  Browser, CLAUDE_CALLBACK, ORIGIN, OWNER_IP, STRANGER_IP, actionTokenFrom, approveFlow, callMcp, connectedOwner, createOAuthClient,
+  Browser, CLAUDE_CALLBACK, ORIGIN, OWNER_IP, STRANGER_IP, actionStepUp, actionTokenFrom, approveFlow, callMcp, connectedOwner, createOAuthClient,
   csrfFrom, enrollOwner, exchangeCode, grantIdOf, harness, issueTokens, login, loginOptions, newAuthenticator, ownerAction, ownerHtml,
   refreshTokens, unescapeHtml, type Harness, type Tokens,
   PANEL_TOKEN_KEY, confirmChange, formFieldsFor, planChange, readPlanPage, stepUpAnswer,
@@ -880,7 +880,8 @@ describe('owner forms are single use (resubmission protection)', () => {
     const h = harness();
     const { owner, tokens } = await issueTokens(h);
     const html = await ownerHtml(owner.browser);
-    const form = { csrf: csrfFrom(html), at: actionTokenFrom(html), action: 'client-rotate' };
+    const form: Record<string, string> = { csrf: csrfFrom(html), at: actionTokenFrom(html), action: 'client-rotate' };
+    form.stepup = await actionStepUp(owner.browser, form, owner.auth);
     const first = await owner.browser.postForm('/owner/action', form);
     expect(first.status).toBe(200);
     const rotated = /<code id="client-secret">([^<]+)<\/code>/.exec(await first.text())?.[1];
@@ -1220,26 +1221,133 @@ describe('the removed-mail switch (owner decision 44)', () => {
   });
 });
 
+describe('actions that need a passkey besides the session (SEC-119)', () => {
+  const setup = async () => {
+    const { h, b, auth } = await enrolled();
+    h.state.killSwitch = true;
+    h.state.credentials.push({ ...h.state.credentials[0]!, id: 'b3RoZXItcGFzc2tleQ', name: 'Other' });
+    return { h, b, auth };
+  };
+  const unchanged = (h: Harness): void => {
+    expect(h.state.killSwitch).toBe(true);
+    expect(h.state.oauthClientId).toBeNull();
+    expect(h.state.credentials.map((c) => c.name)).toEqual(['Laptop', 'Other']);
+  };
+  const ACTIONS: readonly (readonly [string, Record<string, string>, string])[] = [
+    ['kill-off', {}, '/owner'], ['client-rotate', {}, '/owner/security'], ['passkey-delete', { credentialId: 'b3RoZXItcGFzc2tleQ' }, '/owner/security'],
+  ];
+
+  it.each(ACTIONS)('%s: the session alone changes nothing, and says what is needed', async (action, fields, home) => {
+    const { h, b } = await setup();
+    const res = await ownerAction(b, action, fields, null);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('Location')).toBe(`${ORIGIN}${home}?notice=passkey-needed`);
+    unchanged(h);
+  });
+
+  it('a confirmation fits only the action, the passkey and the page it was made for', async () => {
+    const { h, b, auth } = await setup();
+    const form = async (action: string, extra: Record<string, string> = {}): Promise<Record<string, string>> => {
+      const html = await ownerHtml(b);
+      return { csrf: csrfFrom(html), at: actionTokenFrom(html), action, ...extra };
+    };
+    const off = await form('kill-off');
+    const forOff = await actionStepUp(b, off, auth);
+    expect(forOff).not.toBe('');
+    for (const other of [{ ...off, action: 'client-rotate' }, await form('kill-off')]) {
+      expect((await b.postForm('/owner/action', { ...other, stepup: forOff })).headers.get('Location')).toContain('passkey-needed');
+    }
+    const del = await form('passkey-delete', { credentialId: h.state.credentials[0]!.id });
+    const forDel = await actionStepUp(b, del, auth);
+    expect((await b.postForm('/owner/action', { ...del, credentialId: 'b3RoZXItcGFzc2tleQ', stepup: forDel })).headers.get('Location')).toContain('passkey-needed');
+    unchanged(h);
+    expect((await ownerAction(b, 'kill-off', {}, auth)).headers.get('Location')).toContain('notice=kill-off');
+    expect(h.state.killSwitch).toBe(false);
+  });
+
+  it('/owner/action/options: a session, our Origin, the CSRF token, this page\'s token and one of these actions only', async () => {
+    const { h, b } = await setup();
+    const html = await ownerHtml(b);
+    const ok = { csrf: csrfFrom(html), at: actionTokenFrom(html), action: 'kill-off' };
+    expect((await b.postJson('/owner/action/options', ok)).status).toBe(200);
+    expect((await b.get('/owner/action/options')).status).toBe(405);
+    expect((await new Browser(h).postJson('/owner/action/options', ok)).status).toBe(401);
+    expect((await b.postJson('/owner/action/options', ok, { origin: 'https://evil.test' })).status).toBe(403);
+    expect((await b.postJson('/owner/action/options', { ...ok, csrf: 'x' })).status).toBe(403);
+    for (const bad of [{ action: 'kill-on' }, { action: 7 }, { at: 'x' }, { at: undefined }, { credentialId: '<' }]) {
+      expect((await b.postJson('/owner/action/options', { ...ok, ...bad })).status).toBe(400);
+    }
+    unchanged(h);
+  });
+});
+
 describe('adding a passkey', () => {
-  async function addFlow(b: Browser, auth: ReturnType<typeof newAuthenticator>, csrf: string, name = 'Phone'): Promise<Response> {
+  type Auth = ReturnType<typeof newAuthenticator>;
+  interface AddOptions { options: Parameters<Auth['register']>[0]; confirm: Parameters<Auth['assert']>[0] }
+  const stepup = async (owner: Auth, confirm: AddOptions['confirm']): Promise<string> =>
+    JSON.stringify({ challenge: confirm.challenge, assertion: await owner.assert(confirm) });
+  /** `owner` confirms, then `auth` registers. */
+  async function addFlow(b: Browser, owner: Auth, auth: Auth, csrf: string, name = 'Phone'): Promise<Response> {
     const o = await b.postJson('/owner/passkeys/options', { csrf });
     if (o.status !== 200) return o;
-    const { options } = (await o.json()) as { options: Parameters<typeof auth.register>[0] };
-    return b.postJson('/owner/passkeys/verify', { csrf, name, response: await auth.register(options) });
+    const { options, confirm } = (await o.json()) as AddOptions;
+    return b.postJson('/owner/passkeys/verify', { csrf, name, response: await auth.register(options), stepup: await stepup(owner, confirm) });
   }
-  it('enrolls a second passkey with session + CSRF; it can then sign in; deleting one is allowed', async () => {
-    const { h, b } = await enrolled();
+  it('a session alone cannot enroll a passkey: without a confirmation by an enrolled one, or with one made for something else, nothing is stored (SEC-119)', async () => {
+    const { h, b, auth } = await enrolled();
+    const csrf = csrfFrom(await ownerHtml(b));
+    const thief = newAuthenticator();
+    const ask = async (): Promise<AddOptions> => (await (await b.postJson('/owner/passkeys/options', { csrf })).json()) as AddOptions;
+    const send = (response: unknown, step?: string): Promise<Response> =>
+      b.postJson('/owner/passkeys/verify', { csrf, name: 'Thief', response, ...(step !== undefined ? { stepup: step } : {}) });
+    const first = await ask();
+    const reg = await thief.register(first.options);
+    for (const step of [undefined, '', 'x', '{}']) {
+      const r = await send(reg, step);
+      expect(r.status).toBe(403);
+      expect(await r.json()).toEqual({ error: 'passkey_needed' });
+    }
+    // The new passkey cannot confirm itself (it is not enrolled).
+    expect((await send(reg, await stepup(thief, { ...first.confirm, allowCredentials: [] }))).status).toBe(403);
+    // A confirmation made for another registration does not fit this one.
+    const second = await ask();
+    expect((await send(reg, await stepup(auth, second.confirm))).status).toBe(403);
+    // Nor does one made for an owner action.
+    const html = await ownerHtml(b);
+    expect((await send(reg, await actionStepUp(b, { csrf, at: actionTokenFrom(html), action: 'kill-off' }, auth))).status).toBe(403);
+    expect(h.state.credentials.map((c) => c.name)).toEqual(['Laptop']);
+    // The refusals used nothing up: the owner's own confirmation still works, once.
+    expect((await send(reg, await stepup(auth, first.confirm))).status).toBe(200);
+  });
+  it('a session that ended while the request was under way stores nothing', async () => {
+    const { h, b, auth } = await enrolled();
+    const csrf = csrfFrom(await ownerHtml(b));
+    const real = h.state.enrollCredential.bind(h.state);
+    h.state.enrollCredential = async (input) => {
+      if (input.mode === 'add') h.state.sessions.clear();   // a recovery completed in between
+      return real(input);
+    };
+    const res = await addFlow(b, auth, newAuthenticator(), csrf);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: 'no_session' });
+    expect(h.state.credentials).toHaveLength(1);
+  });
+  it('enrolls a second passkey with session + CSRF + an enrolled passkey; it can then sign in; deleting one is allowed and ends the other sessions', async () => {
+    const { h, b, auth } = await enrolled();
     const csrf = csrfFrom(await ownerHtml(b));
     const phone = newAuthenticator();
-    const res = await addFlow(b, phone, csrf);
+    const res = await addFlow(b, auth, phone, csrf);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ redirectTo: '/owner/security?notice=passkey-added' });
     expect(h.state.credentials.map((c) => c.name)).toEqual(['Laptop', 'Phone']);
     expect(await ownerHtml(b)).not.toContain('Only one passkey is enrolled');
-    expect((await login(new Browser(h), phone)).status).toBe(200);
+    const other = new Browser(h);
+    expect((await login(other, phone)).status).toBe(200);
     const first = h.state.credentials[0]?.id ?? '';
     expect((await ownerAction(b, 'passkey-delete', { credentialId: first })).headers.get('Location')).toContain('passkey-deleted');
     expect(h.state.credentials.map((c) => c.name)).toEqual(['Phone']);
+    expect((await b.get('/owner')).status).toBe(200);
+    expect((await other.get('/owner')).status).toBe(303);   // signed out
   });
   it('requires a session, CSRF, Origin and JSON', async () => {
     const { h, b } = await enrolled();
@@ -1249,6 +1357,7 @@ describe('adding a passkey', () => {
     expect((await b.postJson('/owner/passkeys/options', { csrf }, { origin: 'https://evil.test' })).status).toBe(403);
     expect((await b.postJson('/owner/passkeys/options', { csrf }, { contentType: 'text/plain' })).status).toBe(400);
     expect((await b.postJson('/owner/passkeys/verify', { csrf: 'x', response: {} })).status).toBe(403);
+    expect((await b.postJson('/owner/passkeys/verify', { csrf, response: {} })).status).toBe(400);
     expect((await b.postJson('/owner/passkeys/verify', { csrf, response: {} }, { origin: 'https://evil.test' })).status).toBe(403);
     expect((await b.postJson('/owner/passkeys/verify', { csrf, response: {} }, { origin: null })).status).toBe(403);
     expect((await b.postJson('/owner/passkeys/verify', { csrf, response: {} }, { contentType: 'text/plain' })).status).toBe(400);
@@ -1260,24 +1369,26 @@ describe('adding a passkey', () => {
     const { h, b, auth } = await enrolled();
     const csrf = csrfFrom(await ownerHtml(b));
     const o = await b.postJson('/owner/passkeys/options', { csrf });
-    const { options } = (await o.json()) as { options: Parameters<typeof auth.register>[0] };
+    const { options, confirm } = (await o.json()) as AddOptions;
     const reg = await newAuthenticator().register(options);
-    // Same owner, another session (new login): the challenge does not transfer.
+    const step = await stepup(auth, confirm);
+    // Same owner, another session (new login): neither the challenge nor its confirmation transfers.
     const b2 = new Browser(h);
     expect((await login(b2, auth)).status).toBe(200);
     const csrf2 = csrfFrom(await ownerHtml(b2));
-    expect((await b2.postJson('/owner/passkeys/verify', { csrf: csrf2, response: reg })).status).toBe(400);
+    expect((await b2.postJson('/owner/passkeys/verify', { csrf: csrf2, response: reg, stepup: step })).status).toBe(403);
     expect(h.state.credentials).toHaveLength(1);
   });
   it('refuses a duplicate credential', async () => {
     const { h, b, auth } = await enrolled();
     const csrf = csrfFrom(await ownerHtml(b));
     const o = await b.postJson('/owner/passkeys/options', { csrf });
-    const { options } = (await o.json()) as { options: Parameters<typeof auth.register>[0] };
+    const { options, confirm } = (await o.json()) as AddOptions;
+    const step = await stepup(auth, confirm);
     // A credential with this id is already stored (as if registered earlier): the DO refuses the duplicate.
     const reg = await newAuthenticator().register(options);
     h.state.credentials.push({ ...h.state.credentials[0]!, id: reg.id, name: 'pre-existing' });
-    const res = await b.postJson('/owner/passkeys/verify', { csrf, response: reg });
+    const res = await b.postJson('/owner/passkeys/verify', { csrf, response: reg, stepup: step });
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: 'duplicate' });
     expect(h.state.credentials).toHaveLength(2);

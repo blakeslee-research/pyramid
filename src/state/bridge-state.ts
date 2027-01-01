@@ -1009,6 +1009,7 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     const mode = oneOf(x.mode, ENROLL_MODES, 'mode');
     const credential = validateCredential(x.credential);
     const setupHash = mode === 'setup' ? S512(x.setupHash, 'setupHash') : null;
+    const sessionHash = mode === 'add' && x.sessionHash !== undefined ? S512(x.sessionHash, 'sessionHash') : null;
     return this.#tx((): EnrollOutcome => {
       if (setupHash !== null) {
         // One transaction: replace all credentials, consume the setup hash, delete every owner session, disarm, and
@@ -1021,6 +1022,11 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
         this.#sql.exec('DELETE FROM sessions');
         this.#advanceEpoch();
         return { ok: true, replaced };
+      }
+      // A recovery (setup) or a passkey deletion that ended this session since the request began wins.
+      if (sessionHash !== null
+        && this.#first('SELECT 1 AS x FROM sessions WHERE token_hash = ? AND expires_at > ?', sessionHash, this.#now()) === undefined) {
+        return { ok: false, reason: 'no_session' };
       }
       if (this.#first('SELECT 1 AS x FROM credentials WHERE id = ?', credential.id) !== undefined) return { ok: false, reason: 'duplicate' };
       if (this.#credentialCount() >= MAX_CREDENTIALS) return { ok: false, reason: 'too_many' };
@@ -1035,12 +1041,14 @@ export class BridgeState extends DurableObject<Env> implements BridgeStateApi {
     this.#tx(() => { this.#sql.exec('UPDATE credentials SET counter = ?, last_used_at = ? WHERE id = ?', counter, this.#now(), id); });
   }
 
-  async deleteCredential(id: string): Promise<boolean> {
+  async deleteCredential(id: string, keepSession?: string): Promise<boolean> {
     S512(id, 'id');
+    const keep = keepSession === undefined ? null : S512(keepSession, 'keepSession');
     return this.#tx(() => {
       if (this.#first('SELECT 1 AS x FROM credentials WHERE id = ?', id) === undefined) return false;
       if (this.#credentialCount() <= 1) return false;
       this.#sql.exec('DELETE FROM credentials WHERE id = ?', id);
+      if (keep !== null) this.#sql.exec('DELETE FROM sessions WHERE token_hash != ?', keep);
       return true;
     });
   }

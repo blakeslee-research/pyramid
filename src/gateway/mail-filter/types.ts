@@ -216,14 +216,14 @@ export interface ModelJudge {
    *  else null. A by-id call then answers "could not be checked" for missing ids too. */
   unavailable(): Promise<FailReason | null>;
   /** Once, at the end of the call: writes the cache row if verdicts were added, and adds `withheld` to the account's
-   *  mf-withheld counter when it is above 0. */
-  finish(withheld: number): Promise<void>;
+   *  mf-withheld counter when it is above 0, and `unchecked` (those of them that could not be judged) to mf-unchecked. */
+  finish(withheld: number, unchecked?: number): Promise<void>;
   readonly stats: { readonly asked: number; readonly cached: number; readonly failed: number; readonly reason: FilterLogReason | null };
 }
 /** `createModelJudge`. */
 export type CreateModelJudge = (o: ModelJudgeOptions) => ModelJudge;
 /** `countWithheld`: the same counter for a call whose policy never asks the model. Never throws. */
-export type CountWithheld = (state: BridgeStateApi, account: string, withheld: number) => Promise<void>;
+export type CountWithheld = (state: BridgeStateApi, account: string, withheld: number, unchecked?: number) => Promise<void>;
 /** `modelVerdict` (pure): hidden when a ticked category scores at least `threshold` or `instructionLike` is at least 0.5. */
 export type ModelVerdict = (result: ClassifyResult, categories: readonly CategoryId[], threshold: number) => Verdict;
 /** `testVerdict`: the test box's one model call: charged to mf-classify (account and global) and mf-test@g (100 a day),
@@ -233,7 +233,7 @@ export type TestVerdict = (o: ModelJudgeOptions, input: ClassifyInput) => Promis
 export interface FilterUsage {
   readonly classifiedGlobal: number;
   readonly tests: number;
-  readonly accounts: Readonly<Record<string, { readonly classified: number; readonly withheld: number }>>;
+  readonly accounts: Readonly<Record<string, { readonly classified: number; readonly withheld: number; readonly unchecked: number | null }>>;
 }
 /** `readFilterUsage`: consumeQuotas with amount 0, in batches; null when the store does not answer. */
 export type ReadFilterUsage = (state: BridgeStateApi, accounts: readonly string[]) => Promise<FilterUsage | null>;
