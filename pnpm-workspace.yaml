@@ -8,3 +8,11 @@ onlyBuiltDependencies:
 # peer @cloudflare/workers-types stays absent (runtime types come from `wrangler types`).
 autoInstallPeers: true
 strictPeerDependencies: false
+# Fixed versions of two packages that others bring in, where the newest release of the parent still asks for one with known
+# flaws. Remove an entry once its parent asks for a fixed version by itself.
+# - domutils: html-to-text 10.0.1 needs htmlparser2 10, which asks for domutils 3. Pyramid only parses with htmlparser2, and the
+#   built Worker holds none of domutils.
+# - ws: development only (miniflare, under wrangler and the vitest plugin); miniflare pins its version exactly.
+overrides:
+  htmlparser2@10.1.0>domutils: 4.1.2
+  miniflare>ws: 8.23.4

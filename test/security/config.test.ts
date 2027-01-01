@@ -269,7 +269,7 @@ describe('wrangler.jsonc (SEC-40, SEC-31, U-10)', () => {
 describe('package.json and the lockfile (SEC-37)', () => {
   const EXPECTED: Record<string, string> = {
     '@modelcontextprotocol/server': '2.4.0', '@cloudflare/workers-oauth-provider': '1.2.4', '@simplewebauthn/server': '14.1.0', 'postal-mime': '4.2.1',
-    'ical.js': '2.2.1', 'fast-xml-parser': '5.12.0', 'html-to-text': '10.0.1', zod: '4.6.7',
+    'ical.js': '2.2.1', 'fast-xml-parser': '5.12.2', 'html-to-text': '10.0.1', zod: '4.6.7',
   };
   const EXPECTED_DEV: Record<string, string> = {
     wrangler: '4.160.0', vitest: '5.1.0', '@cloudflare/vitest-plugin': '1.7.0', typescript: '6.0.3', '@types/node': '22.20.5',
@@ -320,6 +320,17 @@ describe('package.json and the lockfile (SEC-37)', () => {
     }
     expect(list.sort()).toEqual(['esbuild', 'workerd']);
     expect(ws).not.toMatch(/dangerouslyAllowAllBuilds|neverBuiltDependencies|ignoredBuiltDependencies:\s*\[\s*\]/);
+  });
+
+  it('forces a fixed version only for the two flawed packages that a parent still asks for, and the lockfile holds no other', () => {
+    const block = /\noverrides:\n((?: {2}\S.*\n?)+)/;
+    const wanted = '  htmlparser2@10.1.0>domutils: 4.1.2\n  miniflare>ws: 8.23.4\n';
+    expect(block.exec(file('pnpm-workspace.yaml'))?.[1]).toBe(wanted);
+    const lock = file('pnpm-lock.yaml');
+    expect(block.exec(lock)?.[1]).toBe(wanted);
+    for (const [name, version] of [['domutils', '4.1.2'], ['ws', '8.23.4']] as const) {
+      expect([...lock.matchAll(new RegExp(`^ {2}${name}@([^:(]+)`, 'gm'))].map((m) => m[1]), name).toEqual([version, version]);
+    }
   });
 
   it('the committed lockfile resolves every direct dependency to exactly its pinned version', () => {
