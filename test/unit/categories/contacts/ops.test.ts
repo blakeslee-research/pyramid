@@ -287,6 +287,21 @@ describe('createOp', () => {
     expect(r.T.some((l) => l.startsWith('create'))).toBe(false);
   });
 
+  it('refuses a look-alike whose full name differs but whose name parts compose an existing name (clients may show either)', async () => {
+    for (const f of [{ fullName: 'zz', given: 'Person', family: '1' }, { fullName: 'Person 1', given: 'Zed' }]) {
+      const r = run({ cards: people(2) });
+      const e = await code(createOp(r.env, POLICY, { fields: fields(f) })(r.ctx, r.conn));
+      expect(e.detail).toMatchObject({ reason: 'duplicate_contact_name', ids: [idOf(`${BOOK}P001.vcf`)] });
+      expect(r.T.some((l) => l.startsWith('create'))).toBe(false);
+    }
+    // And an existing card that is shown under the name of its parts only.
+    const p = `${BOOK}J.vcf`;
+    const r = run({ cards: { [p]: { body: simpleCard({ uid: 'J', fn: 'J. D.', emails: ['j@example.org'] }).replace(/^N:.*$/m, 'N:Doe;Jane;;;'), etag: '"j"' } } });
+    expect(r.cards.get(p)!.body).toContain('N:Doe;Jane;;;');
+    const e = await code(createOp(r.env, POLICY, { fields: fields({ fullName: 'Jane Doe' }) })(r.ctx, r.conn));
+    expect(e.detail).toMatchObject({ reason: 'duplicate_contact_name', ids: [idOf(p)] });
+  });
+
   it('a created path other than book + UID + .vcf is the bare internal error, and nothing is indexed', async () => {
     const r = run({ createLocal: `${BOOK}OTHER.vcf` });
     const e = await code(createOp(r.env, NO_CAPS, { fields: fields({ fullName: 'Zed' }) })(r.ctx, r.conn));
@@ -387,6 +402,27 @@ describe('updateOp', () => {
     const r2 = run({ cards: cards() });
     await updateOp(r2.env, POLICY, i({ fields: validateFields({ fullName: 'BEA BRIDGE' } as never) }))(r2.ctx, r2.conn);
     expect(r2.T.includes('list')).toBe(false);
+  });
+
+  it('a change of the name parts alone runs the duplicate check as well', async () => {
+    const r = run({ cards: cards() });
+    const e = await code(updateOp(r.env, POLICY, i({ fields: validateFields({ given: 'Other', family: 'Person' } as never) }))(r.ctx, r.conn));
+    expect(e).toMatchObject({ code: 'gate_refused', detail: { reason: 'duplicate_contact_name' } });
+    expect(r.T.some((l) => l.startsWith('backup') || l.startsWith('put'))).toBe(false);
+  });
+
+  it('a rename of a bridge-created card reaches both forms of its name', async () => {
+    const body = async (f: object): Promise<string> => {
+      const r = run({ cards: cards() });
+      await updateOp(r.env, POLICY, i({ fields: validateFields(f as never) }))(r.ctx, r.conn);
+      return r.cards.get(BRIDGE)!.body;
+    };
+    const full = await body({ fullName: 'Ada New' });
+    expect(full).toMatch(/^FN:Ada New\r$/m);
+    expect(full).toMatch(/^N:;Ada New;;;\r$/m);
+    const parts = await body({ given: 'Ada' });
+    expect(parts).toMatch(/^N:Bridge;Ada;;;\r$/m);
+    expect(parts).toMatch(/^FN:Ada Bridge\r$/m);
   });
 
   it('with no cap the write is only counted: quota gets the null limit', async () => {

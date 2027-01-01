@@ -430,7 +430,7 @@ Do this on a device and network you trust, **promptly after step 7**: until enro
 1. Open `https://mcp.example.com/setup`.
 2. Enter the setup token from step 6.2, optionally a name for the passkey, and click **Create passkey**. Your browser asks for your biometric or PIN. The bridge requires a discoverable passkey with user verification and records no attestation.
 3. On success you are signed in on the owner panel and land on its **Security** page (`/owner/security`), which shows a red warning until a second passkey exists. Completing enrollment replaces all existing passkeys, records the token as used, ends all owner sessions, disarms any connection arming and revokes all existing grants.
-4. **Add a second passkey** on the Security page with **Add a passkey**, on a different authenticator (another device, or a hardware security key). If you lose your only passkey you must recover through your Cloudflare account ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). Up to 10 passkeys can be enrolled. **Delete** appears next to each passkey only while two or more exist; the last one cannot be deleted.
+4. **Add a second passkey** on the Security page with **Add a passkey**: confirm with the passkey you just made, then click **Create the new passkey** and use a different authenticator (another device, or a hardware security key). If you lose your only passkey you must recover through your Cloudflare account ([OPERATIONS.md](OPERATIONS.md#passkey-loss-recovery)). Up to 10 passkeys can be enrolled. **Delete** appears next to each passkey only while two or more exist; the last one cannot be deleted.
 5. Delete the setup token. Enrollment is already closed for that token; this is hygiene:
 
    ```bash

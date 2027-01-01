@@ -1148,7 +1148,7 @@ export const TOOL_LOG_DECISIONS = freeze([
 /** The closed `reason` values of a ToolLog line (contract ToolLogReason), tied as TOOL_LOG_DECISIONS is. */
 export const TOOL_LOG_REASONS = freeze([
   'sent', 'sent_copy_claimed', 'sent_copy_failed', 'protected_folder',
-  'ical_skipped', 'expansion_limit',
+  'ical_skipped', 'expansion_limit', 'instance_limit',
   'series_skipped:rrule_malformed', 'series_skipped:rrule_unsupported', 'series_skipped:rrule_too_large',
   'series_skipped:rrule_unsatisfiable', 'series_skipped:rrule_sparse', 'series_skipped:rrule_start',
   'series_skipped:rrule_multiple', 'series_skipped:series_too_large', 'series_skipped:library_error',

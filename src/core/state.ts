@@ -23,8 +23,10 @@ export type MailRemoveTarget = 'archive' | 'trash';
 export interface LockoutStatus { locked: boolean; retryAfterSec: number; failures: number }
 export interface StoredCredential { id: string; publicKey: Uint8Array; counter: number; transports: string[]; name: string; createdAt: number; lastUsedAt: number | null }
 export interface EnrollmentState { hasCredentials: boolean; consumedSetupHash: string | null; webauthnUserId: string }
-export type EnrollInput = { mode: 'setup'; setupHash: string; credential: StoredCredential } | { mode: 'add'; credential: StoredCredential };
-export type EnrollOutcome = { ok: true; replaced: number } | { ok: false; reason: 'setup_consumed' | 'duplicate' | 'too_many' };
+export type EnrollInput = { mode: 'setup'; setupHash: string; credential: StoredCredential }
+  // `sessionHash`: the owner session that adds it, which must still exist when it is stored (checked in the same transaction).
+  | { mode: 'add'; credential: StoredCredential; sessionHash?: string };
+export type EnrollOutcome = { ok: true; replaced: number } | { ok: false; reason: 'setup_consumed' | 'duplicate' | 'too_many' | 'no_session' };
 export type LeaseKind = 'imap' | 'smtp';
 export type LeaseResult = { granted: true } | { granted: false; retryAfterMs: number };
 export type QuotaKey = 'send' | 'drafts' | 'mail-updates' | 'mail-trash' | 'calendar-writes' | 'contact-writes' | 'deletes' | 'imap-logins';
@@ -128,7 +130,8 @@ export interface BridgeStateApi {
   listCredentials(): Promise<StoredCredential[]>;
   enrollCredential(input: EnrollInput): Promise<EnrollOutcome>; // 'setup': replace all + consume hash + delete sessions + disarm + advance the grants-not-valid-before epoch (every older grant stops working); 'add': one more credential, max 10 creds
   updateCredentialUse(id: string, counter: number): Promise<void>;
-  deleteCredential(id: string): Promise<boolean>;              // false when it is the last credential
+  /** `keepSession`: every other owner session ends with the credential. */
+  deleteCredential(id: string, keepSession?: string): Promise<boolean>;              // false when it is the last credential
   createSession(tokenHash: string, csrfHash: string, ttlSec: number): Promise<void>;
   getSession(tokenHash: string): Promise<{ csrfHash: string; expiresAt: number } | null>;
   deleteSession(tokenHash: string): Promise<void>;

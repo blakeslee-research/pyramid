@@ -58,7 +58,7 @@ import {
 } from '../settings/tools-doc';
 import { droppedTools, validateDoc } from '../settings/validate';
 import { linkCallback, linkFinish, linkStart } from './link-account';
-import { parseStepUpField, stepUpOptions, stepUpProof, type StepUpProof } from './stepup';
+import { parseStepUpField, stepUpOptions, stepUpProof, verifyStepUp, type StepUpProof } from './stepup';
 import { sha256Hex } from '../core/crypto';
 import { baseHeaders, htmlResponse, jsonResponse, newNonce } from '../core/http';
 import { LIMITS } from '../core/limits';
@@ -80,7 +80,7 @@ import type {
   MailFilterAccountView, MailFilterPageView, MailFilterPolicyView, MailFilterStateView, MailFilterTestView, PlanWarning,
 } from './pages/types';
 import { fixedValueLine, parseToolsEdit, toolArgViews, toolArgViewsTyped } from './tools-form';
-import { authenticationOptions, checkAuthentication, checkRegistration, credentialName, registrationOptions } from './passkey';
+import { authenticationOptions, checkAuthentication, checkRegistration, clientDataChallenge, credentialName, registrationOptions } from './passkey';
 import { OWNER_USER_ID, oauthHelpers, revokeAllOwnerGrants } from './provider';
 import { isAccountId, quotaKeyFor } from '../state/state-keys';
 import {
@@ -112,6 +112,12 @@ export const OWNER_ACTIONS = [
   'secrets-forget-unused',
 ] as const;
 export type OwnerAction = (typeof OWNER_ACTIONS)[number];
+/**
+ * The actions that need a fresh passkey assertion besides the session (SEC-119): each one would otherwise let a stolen owner
+ * session keep or widen its access. `client-rotate` shows a client secret, `kill-off` lets agents back in, and deleting a
+ * passkey can lock the owner out. Adding a passkey (/owner/passkeys/verify) needs one as well.
+ */
+export const STEPUP_ACTIONS: readonly OwnerAction[] = Object.freeze(['client-rotate', 'kill-off', 'passkey-delete'] as const);
 
 // The panel's pages (src/auth/pages/layout.ts OWNER_SECTIONS). Every GET page goes through `ownerPageResponse`, so the
 // session check, the sign-in redirect and the response headers are one code path.
@@ -184,6 +190,7 @@ export async function handleOwner(req: Request, env: Env, deps: AppDeps, scope: 
     case APPLY_PATH: return m === 'POST' ? applySettingsRoute(req, env, deps, scope) : methodNotAllowed('POST');
     case CLEANUP_PATH: return m === 'POST' ? removeCleanup(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/action': return m === 'POST' ? ownerAction(req, env, deps, scope) : methodNotAllowed('POST');
+    case '/owner/action/options': return m === 'POST' ? actionOptions(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/options': return m === 'POST' ? passkeyOptions(req, deps, scope) : methodNotAllowed('POST');
     case '/owner/passkeys/verify': return m === 'POST' ? passkeyVerify(req, deps, scope) : methodNotAllowed('POST');
     // Linking a work mail account (link-account.ts, DESIGN §14.3).
@@ -776,6 +783,16 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
   if (!(await verifyActionToken(at, session))) return stale();
   const claimTtl = Math.max(60, Math.ceil((session.expiresAt - deps.now()) / 1000) + 60);
   if (!(await state.claimUse('owner-action', await sha256Hex(at ?? ''), claimTtl))) return stale();
+  if (STEPUP_ACTIONS.includes(action as OwnerAction)) {
+    // After the token is claimed, so a resubmitted form still answers "already submitted"; the page it returns to has a new one.
+    const answer = parseStepUpField(params.get('stepup'), STEPUP_FIELD_MAX);
+    const confirmed = answer !== null && await verifyStepUp(deps, session, await actionHash(action, params.get('credentialId'), at ?? ''),
+      stepUpProof(answer, await ipKey(scope.clientIp)));
+    if (!confirmed) {
+      log.warn('owner_action', { cid, decision: action, reason: answer === null ? 'stepup_required' : 'stepup_invalid' });
+      return seeOther(deps, `${ACTION_HOME[action as OwnerAction]}?notice=passkey-needed`);
+    }
+  }
   log.info('owner_action', { cid, decision: action });
   const api = oauthHelpers(deps, env);
   // The owner stays where they were: back to the page this action's form lives on, with the result as a fixed notice code.
@@ -822,7 +839,8 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
       if (!CREDENTIAL_ID_RE.test(id) || !(await state.listCredentials()).some((c) => c.id === id)) {
         return back('passkey-unknown');
       }
-      return back((await state.deleteCredential(id)) ? 'passkey-deleted' : 'passkey-last');
+      // Every other session ends with it: one that was signed in with the deleted passkey must not outlive it.
+      return back((await state.deleteCredential(id, session.tokenHash)) ? 'passkey-deleted' : 'passkey-last');
     }
     case 'connect-arm':
       await state.armConnect(deps.now() + LIMITS.connectArmMs);
@@ -845,6 +863,25 @@ async function ownerAction(req: Request, env: Env, deps: AppDeps, scope: Request
       return back(r.deleted > 0 ? 'secrets-forgotten' : 'secrets-none');
     }
   }
+}
+
+/** What the passkey assertion for an action is bound to: the action, the passkey it names and the page's single-use token. */
+function actionHash(action: string, credentialId: string | null, at: string): Promise<string> {
+  return sha256Hex(JSON.stringify(['owner-action', action, credentialId ?? '', at]));
+}
+
+/** POST /owner/action/options: the passkey request options for one of STEPUP_ACTIONS, bound to exactly that form. */
+async function actionOptions(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
+  const checked = await jsonWithCsrf(req, deps, scope, SMALL_JSON_MAX);
+  if (!checked.ok) return checked.response;
+  const { action, at, credentialId } = checked.body;
+  if (typeof action !== 'string' || !(STEPUP_ACTIONS as readonly string[]).includes(action)
+    || typeof at !== 'string' || !(await verifyActionToken(at, checked.session))
+    || !(credentialId === undefined || (typeof credentialId === 'string' && CREDENTIAL_ID_RE.test(credentialId)))) {
+    return jsonResponse(400, { error: 'invalid_request' });
+  }
+  const hash = await actionHash(action, credentialId ?? null, at);
+  return jsonResponse(200, { options: await stepUpOptions(deps, checked.session, hash, await ipKey(scope.clientIp)) });
 }
 
 /**
@@ -889,6 +926,14 @@ async function rotateClient(api: OAuthHelpers, deps: AppDeps, scope: RequestScop
 }
 
 // ----- adding a passkey -----
+// Two ceremonies: an existing passkey confirms (a session alone must never be able to enroll its own passkey, which would
+// then pass every other step-up), then the new one is created. The confirmation is bound to the registration challenge, which
+// is single use and bound to the session.
+
+/** What the confirming assertion is bound to. */
+function addPasskeyHash(registrationChallenge: string): Promise<string> {
+  return sha256Hex(JSON.stringify(['add-passkey', registrationChallenge]));
+}
 
 type JsonSessionCheck = { ok: true; session: OwnerSession; body: Record<string, unknown> } | { ok: false; response: Response };
 
@@ -909,8 +954,10 @@ async function jsonWithCsrf(req: Request, deps: AppDeps, scope: RequestScope, ma
 async function passkeyOptions(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
   const checked = await jsonWithCsrf(req, deps, scope, SMALL_JSON_MAX);
   if (!checked.ok) return checked.response;
-  const options = await registrationOptions(deps, 'add-passkey', checked.session.tokenHash, await ipKey(scope.clientIp));
-  return jsonResponse(200, { options });
+  const ip = await ipKey(scope.clientIp);
+  const options = await registrationOptions(deps, 'add-passkey', checked.session.tokenHash, ip);
+  const confirm = await stepUpOptions(deps, checked.session, await addPasskeyHash(options.challenge), ip);
+  return jsonResponse(200, { options, confirm });
 }
 
 async function passkeyVerify(req: Request, deps: AppDeps, scope: RequestScope): Promise<Response> {
@@ -918,15 +965,27 @@ async function passkeyVerify(req: Request, deps: AppDeps, scope: RequestScope): 
   const cid = scope.correlationId;
   const checked = await jsonWithCsrf(req, deps, scope, WEBAUTHN_JSON_MAX);
   if (!checked.ok) return checked.response;
+  // The confirmation first: without it nothing of the registration is used up.
+  const response = checked.body.response as { response?: { clientDataJSON?: unknown } } | null | undefined;
+  const cdj = typeof response === 'object' && response !== null ? response.response?.clientDataJSON : undefined;
+  const challenge = typeof cdj === 'string' ? clientDataChallenge(cdj) : null;
+  if (challenge === null) return jsonResponse(400, { error: 'registration_failed' });
+  const answer = typeof checked.body.stepup === 'string' ? parseStepUpField(checked.body.stepup, STEPUP_FIELD_MAX) : null;
+  if (answer === null || !(await verifyStepUp(deps, checked.session, await addPasskeyHash(challenge), stepUpProof(answer, await ipKey(scope.clientIp))))) {
+    log.warn('passkey', { cid, decision: 'add', reason: answer === null ? 'stepup_required' : 'stepup_invalid' });
+    return jsonResponse(403, { error: 'passkey_needed' });
+  }
   const reg = await checkRegistration(deps, checked.body.response, 'add-passkey', checked.session.tokenHash);
   if (!reg.ok) {
     log.warn('passkey', { cid, decision: 'add', reason: reg.reason });
     return jsonResponse(400, { error: 'registration_failed' });
   }
-  const outcome = await state.enrollCredential({ mode: 'add', credential: { ...reg.credential, name: credentialName(checked.body.name, deps.now()) } });
+  const outcome = await state.enrollCredential({
+    mode: 'add', credential: { ...reg.credential, name: credentialName(checked.body.name, deps.now()) }, sessionHash: checked.session.tokenHash,
+  });
   if (!outcome.ok) {
     log.warn('passkey', { cid, decision: 'add', reason: outcome.reason });
-    return jsonResponse(409, { error: outcome.reason });
+    return jsonResponse(outcome.reason === 'no_session' ? 401 : 409, { error: outcome.reason });
   }
   log.info('owner_action', { cid, decision: 'passkey-add' });
   // The add-a-passkey button is on the Security page, so the owner returns there.

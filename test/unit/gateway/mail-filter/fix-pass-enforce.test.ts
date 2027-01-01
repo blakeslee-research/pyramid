@@ -362,7 +362,7 @@ describe('a role word covers the folders inside its folder', () => {
 /** The ways the model is known to be out before a search looks at a message. */
 const OUTAGES: Readonly<Record<string, () => CallOptions>> = {
   'the budget is spent': () => ({ ai: FakeAi.forbidden(), settings: { dailyCalls: 0 } }),
-  'the circuit is open': () => { noteResult({ kind: 'failed', reason: 'busy' }, Date.now()); return { ai: FakeAi.forbidden() }; },
+  'the circuit is open': () => { for (let i = 0; i < 3; i++) noteResult({ kind: 'failed', reason: 'busy' }, Date.now()); return { ai: FakeAi.forbidden() }; },
   'there is no binding': () => ({ ai: null }),
   'too little time is left': () => ({ ai: FakeAi.forbidden(), budgetMs: 9_000 }),
 };

@@ -147,7 +147,7 @@ async function change(c: Ctx, fields: Record<string, string>): Promise<void> {
 async function setup(): Promise<Ctx> {
   quiet = captureConsole();
   // The message that cannot be judged gets a malformed answer each time it is read: that must not stop the model for the rest.
-  __closeCircuitForTest({ malformedLimit: Infinity });
+  __closeCircuitForTest({ failureLimit: Infinity });
   // zebra: hidden by the model. stumble: the model's answer is not a number, so the message cannot be judged.
   const ai = new FakeAi({ score: (id, s) => (/stumble/i.test(s.subject) ? Number.NaN : id !== 'instruction_like' && /zebra/i.test(s.subject) ? 0.95 : 0.01) });
   const w = await World.create({ env: { LINKED_TOKEN_KEY: E2E_LINK_KEY, AI: ai as unknown as NonNullable<Env['AI']> } });

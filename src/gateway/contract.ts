@@ -992,7 +992,7 @@ export type ToolLogReason =
   // mail: the send path, and the protected-folder refusal
   | 'sent' | 'sent_copy_claimed' | 'sent_copy_failed' | 'protected_folder'
   // calendar: the listing's skip lines (series and zones), the gate lines' operation and rule names
-  | 'ical_skipped' | 'expansion_limit' | `series_skipped:${ToolLogSeriesSkip}` | 'vtimezone_unsafe' | 'zone_cap'
+  | 'ical_skipped' | 'expansion_limit' | 'instance_limit' | `series_skipped:${ToolLogSeriesSkip}` | 'vtimezone_unsafe' | 'zone_cap'
   | 'create' | 'update' | 'delete' | 'respond' | 'calendar_write' | 'assert_participants'
   // contacts: the index and multiget lines, the gate lines (`gate`: a refusal without a reason, as today)
   | 'index_update_failed' | 'card_too_large' | 'card_etag_missing' | 'duplicate_contact_name' | 'contact_point_protected' | 'gate';

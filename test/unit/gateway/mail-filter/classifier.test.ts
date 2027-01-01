@@ -5,6 +5,7 @@ import {
   __closeCircuitForTest, CIRCUIT_OPEN_MS, circuitReason, CLASSIFY_TIMEOUT_MS, CLEF_MODEL_IDS, clefRequest, createClassifier, INSTRUCTION_LIKE, noteResult,
 } from '../../../../src/gateway/mail-filter/classifier';
 import type { CategoryId, ClassifyFailure, ClassifyInput, ClassifyResult } from '../../../../src/gateway/mail-filter/types';
+import { JUDGE_RESERVE_MS } from '../../../../src/gateway/mail-filter/verdicts';
 import { CATEGORY_IDS } from '../../../../src/settings/mail-filter-doc';
 import { AI_FAILURES, FakeAi, MALFORMED_ANSWERS, seededScore, type AiFailure, type MalformedAnswer } from '../../../fakes/fake-ai';
 
@@ -141,11 +142,12 @@ describe('failures', () => {
 });
 
 describe('the timer', () => {
-  it('gives a call 2,500 ms, or what is left of the deadline when that is less', async () => {
+  it('gives a call 6,000 ms, or what is left of the deadline when that is less', async () => {
     const spy = vi.spyOn(globalThis, 'setTimeout');
     await ask(new FakeAi());
     expect(spy.mock.calls.map((c) => c[1])).toContain(CLASSIFY_TIMEOUT_MS);
-    expect(CLASSIFY_TIMEOUT_MS).toBe(2_500);
+    expect(CLASSIFY_TIMEOUT_MS).toBe(6_000);
+    expect(CLASSIFY_TIMEOUT_MS).toBeLessThan(JUDGE_RESERVE_MS);
     spy.mockClear();
     await createClassifier(new FakeAi(), 'clef-flash')!.classify(INPUT, { deadlineAt: Date.now() + 1_000 });
     expect(spy.mock.calls.every((c) => (c[1] ?? 0) <= 1_000)).toBe(true);
@@ -171,10 +173,12 @@ describe('the circuit', () => {
   const T = Date.UTC(2026, 10, 11, 12, 0, 0);
   const failed = (reason: ClassifyFailure): ClassifyResult => ({ kind: 'failed', reason });
 
-  it('busy, a model error and a timeout open it for 30 seconds', () => {
+  it('the third busy, model error or timeout in a row opens it for 30 seconds, and the first two do not', () => {
     for (const reason of ['busy', 'model', 'timeout'] as const) {
       __closeCircuitForTest();
-      expect(circuitReason(T)).toBe(null);
+      noteResult(failed(reason), T);
+      noteResult(failed(reason), T);
+      expect(circuitReason(T), reason).toBe(null);
       noteResult(failed(reason), T);
       expect([circuitReason(T), circuitReason(T + CIRCUIT_OPEN_MS - 1), circuitReason(T + CIRCUIT_OPEN_MS)], reason).toEqual(['circuit', 'circuit', null]);
     }
@@ -187,11 +191,11 @@ describe('the circuit', () => {
     expect([circuitReason(midnight - 1), circuitReason(midnight)]).toEqual(['circuit', null]);
   });
 
-  it('scores, one malformed answer and a missing binding neither open nor close it', () => {
+  it('scores, one failed call and a missing binding neither open nor close it', () => {
     const scores: ClassifyResult = { kind: 'scores', scores: { legal: 0 }, instructionLike: 0 };
     for (const r of [scores, failed('malformed'), failed('binding_missing')]) noteResult(r, T);
     expect(circuitReason(T)).toBe(null);
-    noteResult(failed('busy'), T);
+    for (const reason of ['busy', 'timeout'] as const) noteResult(failed(reason), T);
     noteResult(scores, T + 1);
     expect(circuitReason(T + 2)).toBe('circuit');
   });
