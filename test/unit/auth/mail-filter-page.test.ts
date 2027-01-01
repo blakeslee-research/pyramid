@@ -27,7 +27,7 @@ const policy = (over: Partial<MailFilterPolicyView> = {}): MailFilterPolicyView 
   mode: 'block', rules: [], categories: [], ai: false, aiDailyCalls: null, ...over,
 });
 const account = (over: Partial<MailFilterAccountView> = {}): MailFilterAccountView => ({
-  id: 'work', label: 'Work', own: true, state: 'on', summary: '1 hide rule', aiUsed: 3, withheld: 7, ...over,
+  id: 'work', label: 'Work', own: true, state: 'on', summary: '1 hide rule', aiUsed: 3, withheld: 7, unchecked: 2, ...over,
 });
 
 const view = (over: Partial<MailFilterPageView> = {}): MailFilterPageView => ({
@@ -155,9 +155,13 @@ describe('the states of the stored settings', () => {
     expect(render()).not.toContain('id="gmail-archive"');
   });
 
-  it('the withheld count says that unchecked messages are in it', () => {
+  it('the withheld count tells hidden messages from ones that could not be checked', () => {
     expect(render()).toContain(htmlEscape(WITHHELD_HEADING));
-    expect(WITHHELD_HEADING).toContain('could not be checked');
+    const cell = (over: Partial<MailFilterAccountView>): string => /<span data-withheld="work">.*?<\/td>/.exec(render({ accounts: [account(over)] }))![0];
+    expect(cell({})).toBe('<span data-withheld="work">7</span>: 5 hidden, <strong><span data-unchecked="work">2</span> could not be checked</strong></td>');
+    expect(cell({ unchecked: 0 })).toBe('<span data-withheld="work">7</span>: 7 hidden, <span data-unchecked="work">0</span> could not be checked</td>');
+    expect(cell({ unchecked: null })).toContain('(hidden, or could not be checked)');
+    expect(cell({ withheld: 0, unchecked: 0 })).toBe('<span data-withheld="work">0</span></td>');
   });
 
   it('failed reads: counts read "unavailable", an unreadable account list says so', () => {

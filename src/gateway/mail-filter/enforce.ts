@@ -193,8 +193,8 @@ function ending(ctx: FilterCallCtx, tally: Tally, model: () => ModelJudge | null
     const judge = model();
     const withheld = tally.hidden + tally.undecided;
     try {
-      if (judge !== null) await judge.finish(withheld);
-      else if (withheld > 0) await countWithheld(ctx.runtime.state, ctx.account, withheld);
+      if (judge !== null) await judge.finish(withheld, tally.undecided);
+      else if (withheld > 0) await countWithheld(ctx.runtime.state, ctx.account, withheld, tally.undecided);
     } catch {
       // Counting and caching never change an answer.
     }

@@ -6508,7 +6508,7 @@ auditQuery(filter: { tool: string | null; account: string | null; outcome: strin
 |---|---|
 | `web-calls@g`, `web-calls@w:<id>` | UTC day |
 | `web-minute@w:<id>` | minute |
-| `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>`, `mf-withheld@m:<account>` | UTC day |
+| `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>`, `mf-withheld@m:<account>`, `mf-unchecked@m:<account>` | UTC day |
 
 `<id>` matches `/^[a-z][a-z0-9_-]{1,40}$/` (a stable web-tool id the later step assigns); `<account>` is the account-id grammar, `icloud` allowed (the `mf-` keys are a family of their own, not bare legacy keys). `isDailyQuotaKey` (`countQuota`, `consumeQuotas`) admits the daily ones and never `web-minute`; `quotaKeyFor` and `storageKeyFor` cannot produce them, and `accountPurge` needs no row for them (they expire with their window). **Two scan rules with empty allow-lists** pin that nothing writes them: any spelling of `web-calls` or `web-minute`, of `mf-classify`, `mf-withheld` or `mf-test`, of the identifiers `WEB_CALLS`, `WEB_MINUTE`, `MF_CLASSIFY`, `MF_WITHHELD` or `MF_TEST`, or a literal that is only the prefix `web-` or `mf-` (closed by its quote or continued by a substitution), in any file but the two definition files is a violation (escapes decoded).
 
@@ -6765,6 +6765,7 @@ The answer is parsed strictly: `model` is the asked short name or catalogue id; 
 | `mf-classify@g` | all model calls | `ai.dailyCalls` (default 2,000) |
 | `mf-test@g` | test-box model calls | 100 |
 | `mf-withheld@m:<account>` | messages withheld (hidden plus undecided), once per call that withheld them | none; shown to the owner only |
+| `mf-unchecked@m:<account>` | the undecided ones among them, counted in a call of its own, so a storage object that does not know the key yet still counts the rest | none; shown to the owner only |
 
 **Budget and limits.** After the circuit check a judge charges up to **4** calls (`consumeQuotas`) and sends them; a message never sent is never charged; a refused or failed charge is a spent budget. Per request, shared by every account's judge: at most **4** calls in flight and **100** in all; none starts with less than 10 s before the deadline. Each distinct text is asked once. Whatever cannot be answered is undecided.
 

@@ -217,7 +217,7 @@ The **Mail filter** page (`/owner/mail-filter`, since F1) decides which email Cl
 
 **What is on the page**
 
-- **Your accounts:** each mail account, what applies to it, **AI checks today** and **Times a message was withheld today**. Click **Change** to show an account's settings below, or **All accounts without their own settings** for the shared ones.
+- **Your accounts:** each mail account, what applies to it, **AI checks today** and **Times a message was kept from Claude today**. Click **Change** to show an account's settings below, or **All accounts without their own settings** for the shared ones.
 - **The settings:** what Claude sees ("everything except what the filter catches", or "only what I allow"), the **Rules**, the **Built-in categories** and the **AI check**. An account uses the shared settings until you click **Give this account its own settings**. That makes a **copy**: later changes to the shared settings no longer reach the account. **Use the settings for all accounts again** drops the copy. A new account follows the shared settings. An account's own settings belong to its id (made from its name), so an account removed and added again under another name follows the shared settings.
 - **AI checking: model, budget and threshold**, which apply to every account with AI checking on.
 - **Test box:** an account, a sender and a subject (and optionally a line of text) answer "Would be shown", "Would be hidden: …" with the reason, or "Could not be checked: …". Folder and label rules are not tested, because a typed message is in no folder. If your rules and categories do not decide and AI checking is on, the text you typed goes to the model: a real check that counts against the daily budget and against the test box's own limit of 100 a day.
@@ -235,7 +235,7 @@ The check page says which applies before anything is saved. It also warns you wh
 
 **Reading the counters** (all per UTC day, starting again at 00:00 UTC)
 
-- **Times a message was withheld today** counts messages hidden **plus** messages that could not be checked, once for each call that met them. One hidden email that Claude's searches run into five times counts five. It is a sign that the filter is working, not a number of emails.
+- **Times a message was kept from Claude today** counts messages hidden and messages that could not be checked, and shows the two apart, once for each call that met them. "Could not be checked" above zero means the AI was unavailable, slow or over its budget, or a message could not be read: it is not the filter at work. One hidden email that Claude's searches run into five times counts five. The hidden count is a sign that the filter is working, not a number of emails.
 - **AI checks today** (per account) and **AI checks used today** (all accounts, against your budget) count calls to the model. A message already checked in the last 30 days costs nothing. Test-box checks are also shown separately ("by the test box").
 - A counter that says **unavailable** could not be read just now. Reload the page.
 
@@ -842,7 +842,7 @@ First check `account_info` and `accounts_list` (from Claude) and the owner page:
 | `too_large`, reason `backup_too_large` | The item to be overwritten or deleted exceeds 1,000,000 characters and cannot be backed up | Make the change in Apple's apps. |
 | `internal`, reason `backup_failed` | The backup could not be stored: usually the backup store is full (see the storage line under Backups on the Activity page) | Wait until older backups expire, or make the change in Apple's apps. |
 | `too_large`, reason `result_too_large` | Even with every text field shortened, the result exceeded 120,000 characters | Lower `limit` or `maxChars`. (`resultTruncated: true` in a successful result means text fields were shortened.) |
-| `unsupported`, reason `search_criteria` | iCloud rejected the search (for example non-ASCII or `text`; unverified, U-6) | Simplify the search. |
+| `unsupported`, reason `search_criteria` | iCloud rejected the search (for example non-ASCII or `text`; unverified, U-6), or a search of a Microsoft account has a term with no letter or digit | Simplify the search. |
 | `unsupported`, reason `move_unavailable` | The IMAP server offers neither MOVE nor UIDPLUS (U-3) | None in the bridge; flagging and reading still work. |
 | `unsupported`, reason `folder_role_missing` | A folder role (Sent, Drafts, Trash …) could not be found | Set `MAILBOX_OVERRIDES`, for example `{"sent":"Sent Messages"}`. |
 | `unsupported`, reason `binary_attachment` | The attachment is not text-like | By design. |

@@ -451,3 +451,31 @@ describe('through the real provider (SEC-11)', () => {
     expect(await res.json()).toEqual({ error: 'invalid_client' });
   });
 });
+
+describe('a spent address budget (Claude\'s requests share their addresses with other people\'s)', () => {
+  const limiter = (allow: (key: string) => boolean): { keys: string[]; limit: (o: { key: string }) => Promise<{ success: boolean }> } => {
+    const keys: string[] = [];
+    return { keys, limit: async ({ key }) => { keys.push(key); return { success: allow(key) }; } };
+  };
+  const spent = (): Response => new Response('{"error":"rate_limited"}', { status: 429 });
+
+  it('a request that names the owner\'s client goes on, charged to that client alone', async () => {
+    const rl = limiter(() => true);
+    const t = depsWithClient('client-1', { env: { RL_AUTH: rl as unknown as RateLimit } });
+    const r = await guardToken(tokenReq({ grant_type: 'refresh_token', client_id: 'client-1', refresh_token: 'x' }), t.deps, { limited: spent() });
+    expect('forward' in r).toBe(true);
+    expect(rl.keys).toEqual([`client:${await sha256Hex('client-1')}`]);
+  });
+
+  it('every other request gets the 429, whatever is wrong with it, and the client\'s own budget can run out too', async () => {
+    const rl = limiter(() => false);
+    const t = depsWithClient('client-1', { env: { RL_AUTH: rl as unknown as RateLimit } });
+    const others: Record<string, string>[] = [{ grant_type: 'refresh_token', client_id: 'stranger' }, { grant_type: 'refresh_token' }];
+    for (const body of others) {
+      expect((await statusOf(await guardToken(tokenReq(body), t.deps, { limited: spent() })))[0]).toBe(429);
+    }
+    expect(rl.keys).toEqual([]);
+    expect((await statusOf(await guardToken(tokenReq({ grant_type: 'refresh_token', client_id: 'client-1' }), t.deps, { limited: spent() })))[0]).toBe(429);
+    expect(rl.keys).toHaveLength(1);
+  });
+});

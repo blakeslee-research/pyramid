@@ -39,11 +39,11 @@ export type CacheKey = 'dav:caldav' | 'dav:carddav' | 'mail:folders';
 // Durable Object validates them with src/state/state-keys.ts; a suffixed `icloud` key or lease kind is refused. -----
 /** `<action>@g`, `<action>@t:<tag>`, `<action>@a:<account>` (UTC day only) and `imap-logins@a:<account>` (minute only). Since S3
  *  also `web-calls@g` and `web-calls@w:<id>` (UTC day only) and `web-minute@w:<id>` (minute only), accepted with no writer until S4,
- *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` and `mf-withheld@m:<account>` (UTC day only),
+ *  and the mail-filter keys `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>`, `mf-withheld@m:<account>` and `mf-unchecked@m:<account>` (UTC day only),
  *  accepted with no writer until the mail-filter step. */
 export type ScopedDailyQuotaKey = `${DailyQuotaKey}@g` | `${DailyQuotaKey}@t:${string}` | `${DailyQuotaKey}@a:${string}`
   | 'web-calls@g' | `web-calls@w:${string}`
-  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}`;
+  | 'mf-classify@g' | 'mf-test@g' | `mf-classify@m:${string}` | `mf-withheld@m:${string}` | `mf-unchecked@m:${string}`;
 export type ScopedQuotaKey = ScopedDailyQuotaKey | `imap-logins@a:${string}` | `web-minute@w:${string}`;
 /** `imap@<account>`, `smtp@<account>`: a separate lease pool per account. */
 export type AccountLeaseKind = `${LeaseKind}@${string}`;

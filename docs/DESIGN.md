@@ -123,7 +123,7 @@ Every response carries `Cache-Control: no-store`, `X-Content-Type-Options: nosni
 | OPTIONS | any path | 405; no CORS is offered | — | — | — |
 | GET | `/.well-known/oauth-protected-resource/mcp` | RFC 9728 (provider); the bare `/.well-known/oauth-protected-resource` is 404 (RFC 9728 §3.3, no alias) | none | no | RL_AUTH / ip |
 | GET | `/.well-known/oauth-authorization-server` | RFC 8414 (provider) | none | no | RL_AUTH / ip |
-| POST | `/token` | code/refresh exchange, RFC 7009 revocation (provider) | client secret (own) / PKCE public client (cimd) | yes | RL_AUTH / ip |
+| POST | `/token` | code/refresh exchange, RFC 7009 revocation (provider) | client secret (own) / PKCE public client (cimd) | yes | RL_AUTH / ip; own mode, once that is spent: RL_AUTH / `client:` for the owner's client only |
 | GET | `/authorize` | consent page for every valid request (independent of arming and enrollment) | passkey to approve | no | RL_AUTH / ip |
 | POST | `/authorize/decision` | approve/deny, JSON | consent-handle cookie (checked first) + UV passkey + arming (checked last) | no | RL_AUTH / ip |
 | GET | `/setup` | enrollment page (the same static page in every state) | SETUP_TOKEN | no | RL_AUTH / ip |
@@ -150,7 +150,7 @@ No `/register` (DCR off), no unauthenticated health endpoint. A asserts the prov
 6. Rate limit per the table → 429. On `/mcp` only a request without a bearer token of the shape the provider issues (`owner:<16>:<32>`, parsed like the provider parses `Authorization`) is charged here, to `RL_MCP` / `anon:<ipKey>`: it can never authenticate. A request carrying such a token is not charged at the edge; once the provider has validated it, the auth front charges `RL_MCP` / `grant:<grantId>` (review R-1). Nobody without the owner's token, e.g. another Anthropic customer behind the same shared egress address, can spend the owner's budget.
 7. `/mcp`, `/token`: DO `getControl()`; kill switch on → 503. Store control in `scope.control`. (`/authorize*` and `/owner*` also load control into `scope.control`.)
 
-`ipKey(ip)` (in `auth/ip.ts`): IPv4 full address, IPv6 the /56 (review R-6: a /64 per key let one allocation mint 256–65,536 budgets), rendered as the first four hextets with the low byte of the fourth cleared plus `/56`; `sha256Hex('ip1:' + that).slice(0, 32)`; missing header → `'none'`. It keys lockouts, RL_AUTH, the challenge caps and the `anon:` /mcp bucket.
+`ipKey(ip)` (in `auth/ip.ts`): IPv4 full address, IPv6 the /56 (review R-6: a /64 per key let one allocation mint 256–65,536 budgets), rendered as the first four hextets with the low byte of the fourth cleared plus `/56`; `sha256Hex('ip1:' + that).slice(0, 32)`; missing header → `'none'`. It keys lockouts, RL_AUTH, the challenge caps and the `anon:` /mcp bucket. One exception: Claude's token requests come from addresses that all of its users share, so others can spend that budget. In own mode a `POST /token` over it is still read, and goes on only when it names the owner's client, charged to `client:` plus the SHA-256 of the client id; every other one gets the 429.
 
 ---
 
@@ -590,7 +590,7 @@ export function toToolError(e: unknown, correlationId: string): ToolErrorPayload
 | rate_limited | yes | Too many requests; retry later. |
 | too_large | no | The result or item is too large. |
 | unsupported | no | This operation is not supported by the server. |
-| upstream_unavailable | yes | iCloud is temporarily unavailable; retry later. |
+| upstream_unavailable | yes | iCloud is temporarily unavailable; retry later. (For a Google or Microsoft account `render.ts` names that provider here and in the next row, and the mail filter when it refused.) |
 | upstream_auth_failed | no | iCloud rejected the app-specific password. If the Apple Account password was changed, all app-specific passwords were revoked; the owner must create a new one and update the Worker secret. |
 | circuit_open | no | iCloud access is paused after repeated authentication failures. The owner must update the app-specific password and reset the breaker on the owner page. |
 | disabled | no | This capability is disabled. |
@@ -1355,7 +1355,7 @@ return handler.fetch(normalized.request, { parsedBody: normalized.parsedBody, au
 - `normalizeRecur` reduces the parsed rule to what 2.2.1 actually reads (sorted, de-duplicated lists; ical.js's quirks modelled: lazy date normalisation, DAILY's exact-string BYDAY match, one-digit ordinals, Julian leap years before 1753); `planRule` brute-forces the 400-year Gregorian cycle along the lattice the iterator visits from this DTSTART (DTSTART + k·INTERVAL) to find the largest gap between occurrences; `everSatisfiable` decides whether a rule can occur from any start.
 - An unsafe rule has a reason (`rrule_malformed`, `rrule_unsupported`, `rrule_too_large`, `rrule_unsatisfiable`, `rrule_sparse`, `rrule_start`, `rrule_multiple`, `series_too_large`); some legitimate but unusual shapes (week-number rules, sub-daily rules with day filters) are among the unsupported ones.
 - `recurrence.ts` iterates a re-built copy of the normalised rule with `RecurIterator` directly (not `RecurExpansion`), merges RDATEs and applies EXDATEs by exact membership itself, and stops a series before the next `next()` could exceed its budget, after `LIMITS.expansionMaxIterations` (50,000) steps, or when the request's `RRULE_LISTING_BUDGET` is spent (logged `expansion_limit`; that series yields no instances).
-- Caps per series: RDATE 1,000 values, EXDATE 2,000, overrides 1,000. VTIMEZONE observances are checked the same way (≤ 100 observances and 2,000 RDATEs per zone, a work cap per resource), and zones without VTIMEZONE resolved through `Intl` are capped at 8 per resource and 32 per request (P-1; the rest float), with generated zones cached.
+- Caps per series: RDATE 1,000 values, EXDATE 2,000, overrides 1,000. VTIMEZONE observances are checked the same way (≤ 100 observances and 2,000 RDATEs per zone, a work cap per resource; an observance's rule is a yearly month rule, with a time of day only where it repeats the DTSTART's, as Lotus Notes writes it, or a plain `FREQ=YEARLY`), and zones without VTIMEZONE resolved through `Intl` are capped at 8 per resource and 32 per request (P-1; the rest float), with generated zones cached.
 - A series the guard refuses is not expanded: listings show its master once (when it overlaps the window) with `recurrenceUnexpanded: true` and count it in `Page.skipped` (logged `series_skipped:<reason>`); instance lookups → `unsupported{reason:'recurrence_unsafe'}`. A library error on an accepted rule is contained to its series (`library_error`).
 Otherwise, for each master VEVENT, instances come from the guarded iterator with overrides related by UID; `STATUS:CANCELLED` overrides and EXDATEs are skipped; instances overlapping [start, end) are kept.
 

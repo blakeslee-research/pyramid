@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { cutHeadTail, MIDDLE_MARKER } from '../../../src/core/body-text';
 import { untrusted, type UntrustedText } from '../../../src/core/content';
+import { noteErrorProvider, type ErrorProvider } from '../../../src/core/error-source';
 import { BridgeError, ERROR_MESSAGES, type ErrorCode } from '../../../src/core/errors';
 import { LIMITS } from '../../../src/core/limits';
 import { ENVELOPE_KEY, envelopeNotice, renderError, renderSuccess } from '../../../src/mcp/render';
@@ -154,6 +155,21 @@ describe('renderError (SEC-33)', () => {
       expect(Object.keys(doc.error).every((k) => ['code', 'message', 'retryable', 'correlationId', 'field', 'reason', 'limit', 'retryAfterSec', 'ids', 'hint'].includes(k))).toBe(true);
     }
     expect(JSON.parse(text(renderError(leaky, CID))).error.code).toBe('internal');
+  });
+
+  it('names the provider whose account failed, and the mail filter when it refused', () => {
+    const message = (e: BridgeError): string => JSON.parse(text(renderError(e, CID))).error.message as string;
+    const of = (code: ErrorCode, provider: ErrorProvider): string => {
+      const e = new BridgeError(code);
+      noteErrorProvider(e, provider);
+      return message(e);
+    };
+    expect(message(new BridgeError('upstream_unavailable'))).toContain('iCloud');
+    expect(of('upstream_unavailable', 'Google')).toBe('Google is temporarily unavailable; retry later.');
+    expect(of('upstream_auth_failed', 'Microsoft')).toMatch(/^Microsoft refused the account's sign-in\./);
+    expect(of('upstream_unavailable', 'other')).not.toMatch(/iCloud|Google|Microsoft/);
+    expect(of('not_found', 'Google')).toBe(ERROR_MESSAGES.not_found.message);
+    expect(message(new BridgeError('upstream_unavailable', { reason: 'mail_filter_unavailable' }))).toBe("The owner's mail filter could not check this mail, so the call was refused.");
   });
 
   it('sanitizes detail strings', () => {

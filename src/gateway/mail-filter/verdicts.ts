@@ -20,7 +20,7 @@ import { sha256Hex } from '../../core/crypto';
 import { stateCall, type BridgeStateApi, type QuotaItem, type ScopedCacheKey } from '../../core/state';
 import { canonicalJson } from '../../settings/canonical';
 import { CATEGORY_IDS } from '../../settings/mail-filter-doc';
-import { isAccountId, MAX_QUOTA_ITEMS, MF_CLASSIFY, MF_TEST, MF_WITHHELD, storageKeyFor } from '../../state/state-keys';
+import { isAccountId, MAX_QUOTA_ITEMS, MF_CLASSIFY, MF_TEST, MF_UNCHECKED, MF_WITHHELD, storageKeyFor } from '../../state/state-keys';
 import { circuitReason, INSTRUCTION_LIKE, noteResult } from './classifier';
 import type {
   AiModel, CategoryId, ClassifyInput, ClassifyResult, FailReason, FilterLogReason, FilterUsage, MailFilterRuntime, ModelJudge, ModelJudgeOptions,
@@ -136,6 +136,7 @@ const accountCalls = (account: string): QuotaItem['key'] => `${MF_CLASSIFY}@m:${
 const GLOBAL_CALLS: QuotaItem['key'] = `${MF_CLASSIFY}@g`;
 const TEST_CALLS: QuotaItem['key'] = `${MF_TEST}@g`;
 const withheldKey = (account: string): QuotaItem['key'] => `${MF_WITHHELD}@m:${account}`;
+const uncheckedKey = (account: string): QuotaItem['key'] => `${MF_UNCHECKED}@m:${account}`;
 
 /** What today's budgets leave for this account; 0 when the store does not answer. Reads only. */
 async function roomLeft(o: ModelJudgeOptions): Promise<number> {
@@ -343,7 +344,7 @@ export function createModelJudge(o: ModelJudgeOptions): ModelJudge {
       const why = classifier === null ? 'binding_missing' : circuitReason(runtime.now()) ?? (await roomNow() > 0 ? null : 'budget');
       return why === null ? null : because(why);
     },
-    finish: async (withheld) => {
+    finish: async (withheld, unchecked = 0) => {
       if (finished) return;
       finished = true;
       if (added && cache !== null) {
@@ -353,19 +354,26 @@ export function createModelJudge(o: ModelJudgeOptions): ModelJudge {
           stats.reason ??= 'cache_write_failed';
         }
       }
-      await countWithheld(runtime.state, account, withheld);
+      await countWithheld(runtime.state, account, withheld, unchecked);
     },
     stats,
   };
 }
 
-/** Adds to the account's count of withheld messages (shown to the owner, never enforced). Never throws. */
-export async function countWithheld(state: BridgeStateApi, account: string, withheld: number): Promise<void> {
+/** Adds to the account's counts of withheld messages and of those among them that could not be checked (shown to the owner, never
+ *  enforced). Two calls, so that a store that does not know the second key yet still counts the first. Never throws. */
+export async function countWithheld(state: BridgeStateApi, account: string, withheld: number, unchecked = 0): Promise<void> {
   if (!Number.isSafeInteger(withheld) || withheld <= 0) return;
   try {
     await stateCall(state, 'consumeQuotas', [{ key: withheldKey(account), amount: withheld, limit: null }]);
   } catch {
     // A count only: the message is withheld whether or not it is counted.
+  }
+  if (!Number.isSafeInteger(unchecked) || unchecked <= 0) return;
+  try {
+    await stateCall(state, 'consumeQuotas', [{ key: uncheckedKey(account), amount: unchecked, limit: null }]);
+  } catch {
+    // As above.
   }
 }
 
@@ -409,8 +417,24 @@ export async function readFilterUsage(state: BridgeStateApi, accounts: readonly 
   } catch {
     return null;
   }
-  const byAccount = Object.create(null) as Record<string, { classified: number; withheld: number }>;
-  for (const [i, id] of ids.entries()) byAccount[id] = { classified: used[2 + 2 * i] ?? 0, withheld: used[3 + 2 * i] ?? 0 };
+  // Read apart: a store that does not know this key yet refuses it, and the other counts still stand.
+  const unchecked: number[] | null = await (async () => {
+    const out: number[] = [];
+    try {
+      for (let at = 0; at < ids.length; at += MAX_QUOTA_ITEMS) {
+        const r = await stateCall(state, 'consumeQuotas', ids.slice(at, at + MAX_QUOTA_ITEMS).map((id) => ({ key: uncheckedKey(id), amount: 0, limit: null })));
+        if (!r.allowed) return null;
+        out.push(...r.used);
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  })();
+  const byAccount = Object.create(null) as Record<string, { classified: number; withheld: number; unchecked: number | null }>;
+  for (const [i, id] of ids.entries()) {
+    byAccount[id] = { classified: used[2 + 2 * i] ?? 0, withheld: used[3 + 2 * i] ?? 0, unchecked: unchecked === null ? null : unchecked[i] ?? 0 };
+  }
   return { classifiedGlobal: used[0] ?? 0, tests: used[1] ?? 0, accounts: byAccount };
 }
 

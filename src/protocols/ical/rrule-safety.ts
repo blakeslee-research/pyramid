@@ -967,11 +967,16 @@ export function everSatisfiable(rule: NormalizedRule): boolean {
 // ---------------------------------------------------------------------------------------------
 // VTIMEZONE observances
 
-/** Shapes real VTIMEZONEs use: YEARLY, INTERVAL 1, BYMONTH plus one BYDAY and/or a short BYMONTHDAY list. */
-function timezoneShapeOk(r: NormalizedRule): boolean {
-  return r.freq === 'YEARLY' && r.interval === 1 && r.bymonth.length >= 1 && r.bymonth.length <= 2 && r.byday.length <= 1
-    && r.bymonthday.length <= 7 && !has(r.bysetpos) && !has(r.byyearday) && !has(r.byweekno)
-    && !has(r.byhour) && !has(r.byminute) && !has(r.bysecond);
+/** A BYHOUR, BYMINUTE or BYSECOND that only repeats the observance's own DTSTART (Lotus Notes writes them): it changes nothing. */
+const repeats = (list: readonly number[], own: number): boolean => list.length === 0 || (list.length === 1 && list[0] === own);
+
+/** Shapes real VTIMEZONEs use: YEARLY, INTERVAL 1, BYMONTH plus one BYDAY and/or a short BYMONTHDAY list, or none of the
+ *  three (the DTSTART's own date every year); a time of day only when it is the DTSTART's. */
+function timezoneShapeOk(r: NormalizedRule, start: WallTime): boolean {
+  const day = r.bymonth.length === 0 ? r.byday.length === 0 && r.bymonthday.length === 0
+    : r.bymonth.length <= 2 && r.byday.length <= 1 && r.bymonthday.length <= 7;
+  return r.freq === 'YEARLY' && r.interval === 1 && day && !has(r.bysetpos) && !has(r.byyearday) && !has(r.byweekno)
+    && repeats(r.byhour, start.hour) && repeats(r.byminute, start.minute) && repeats(r.bysecond, start.second);
 }
 
 /**
@@ -981,7 +986,7 @@ function timezoneShapeOk(r: NormalizedRule): boolean {
 export function timezoneRuleCost(recur: unknown, start: WallTime, coverYear: number): { ok: true; cost: number } | RuleRejection {
   const n = normalizeRecur(recur);
   if (!n.ok) return n;
-  if (!timezoneShapeOk(n.rule)) return { ok: false, reason: 'rrule_unsupported' };
+  if (!timezoneShapeOk(n.rule, start)) return { ok: false, reason: 'rrule_unsupported' };
   const p = planRule(n.rule, start);
   if (!p.ok) return p;
   const endYear = Math.min(n.rule.untilYear ?? Number.POSITIVE_INFINITY, coverYear) + 1;

@@ -284,7 +284,7 @@ These are the design's numbered requirements (SEC-n). Each has an automated test
 | SEC-31 | Logging is allowlisted; invocation logs are off; a canary password, token, address and subject never appear in logs, results or errors. |
 | SEC-32 | Every response has `Cache-Control: no-store` and no `Access-Control-*` header. |
 | SEC-33 | No credential in tool output; error conversion ignores the underlying cause and message. |
-| SEC-34 | Rate limits as specified; a missing or failing binding means allowed, plus a configuration problem when missing. |
+| SEC-34 | Rate limits as specified (a token request that names the owner's client has a budget of its own once its address's is spent); a missing or failing binding means allowed, plus a configuration problem when missing. |
 | SEC-35 | Edge guard order: wrong `Host` 404; `OPTIONS` 405 everywhere; `/mcp/<x>` 404; a foreign `Origin` on provider routes 403. |
 | SEC-36 | Tool output ≤ 120,000 characters: untrusted text fields are shortened with explicit markers first, then `too_large`; per-field caps apply. |
 | SEC-37 | Supply chain: exact versions, locked dependencies, frozen installs, build scripts only for `esbuild` and `workerd`. |

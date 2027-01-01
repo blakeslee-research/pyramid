@@ -442,14 +442,15 @@ describe('a seeded corpus: every body the old code would write passes', () => {
     // old code's own refusals (rule 3 on a participant outside the allowlist; not_found{not_invited} for a response to an
     // event the owner organizes): it would write nothing, so there is no body to inspect.
     expect(passed).toEqual(CORPUS_PIN);
-    expect(Object.values(passed).reduce((a, b) => a + b, 0)).toBe(1350);
+    expect(Object.values(passed).reduce((a, b) => a + b, 0)).toBe(1323);
     expect(Object.keys(skipped).every((k) => /:(gate_refused|not_found|invalid_input)$/.test(k)), JSON.stringify(skipped)).toBe(true);
   });
 });
 
-/** Passing bodies per kind on the 300 seeds above (measured; a change here is a change of the corpus, not of the code). */
+/** Passing bodies per kind on the 300 seeds above (measured; a change here is a change of the corpus, not of the code;
+ *  except 2026-12-31: a guest list with someone outside the allowlist is now refused on an event that has guests, 27 bodies fewer). */
 const CORPUS_PIN: Record<string, number> = {
-  'create': 300, 'update-all': 230, 'update-all-attendees': 230, 'update-this': 155, 'update-this-attendees': 155, 'delete-this': 155,
+  'create': 300, 'update-all': 230, 'update-all-attendees': 215, 'update-this': 155, 'update-this-attendees': 143, 'delete-this': 155,
   'respond-series': 65, 'respond-instance-new': 42, 'respond-instance-existing': 18,
 };
 

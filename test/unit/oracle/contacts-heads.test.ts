@@ -292,7 +292,8 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // is accepted and refused exactly as before.
   // 2026-12-31 review fixes: enrollCredential's 'add' gains an optional sessionHash and the outcome 'no_session', and deleteCredential an optional
   // keepSession (types and comments only); no copy calls either method.
-  'src/core/state.ts': 'c4ce98f9d68ed4213ef6662e1468d2340a23aead09be3f71374e6b3fbd434a9a',
+  // 2026-12-31 smaller review items: the quota key type gains mf-unchecked@m:<account> (a wider type and a comment); no copy writes it.
+  'src/core/state.ts': 'b8a032d4531010e1a20c5bec3daf635a186298a8e262bf0fca2a59ca65020a7e',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -304,7 +305,9 @@ const CONTACTS_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // behaviour changes, tested in test/unit/categories/contacts/ops.test.ts. Every other edit is as before.
   'src/protocols/vcard/vcard-map.ts': '49eb3bbb77d86329599a65750d68646d163e20c7162be473d871f319959b5819',
   'src/protocols/vcard/vcard.ts': 'b7bbebbf27a6110a07354dc627b62e2f30b4b0a9be13d93f0088815beb058dd2',
-  'src/state/state-keys.ts': '3073a1d95814d6b1d777cede9d9dac32b7e41d2301b889efa7b6334bd061b0d3',
+  // 2026-12-31 smaller review items: isDailyQuotaKey and isQuotaKey also accept mf-unchecked@m:<account>; every key the copies use is accepted
+  // and refused as before.
+  'src/state/state-keys.ts': 'b44d7555fc832dc47d00895977aeb2070fc74df62218f0c5e707815c53d69597',
 });
 
 /**
