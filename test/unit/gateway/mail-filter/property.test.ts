@@ -342,7 +342,7 @@ async function load(c: Ctx, mail: Mail): Promise<Map<Msg, string | number>> {
   c.providers.requests.length = 0;
   quiet!.lines.length = 0;
   // The fake marks a message that cannot be judged with a malformed answer; three in a row must not end the model for the rest.
-  __closeCircuitForTest({ malformedLimit: Infinity });
+  __closeCircuitForTest({ failureLimit: Infinity });
   return where;
 }
 
@@ -533,13 +533,13 @@ describe('mail filter property test (seeded; the production recognisers are the 
       const own = mulberry32(~(SEED + n));   // its own sequence, so the rest of the case draws what it always drew
       for (const w of asking) {
         for (const text of [undefined, 'zznosuchwordqq']) {
-          noteResult({ kind: 'failed', reason: 'busy' }, Date.now() + 1e12);   // open for longer than any clock of the world runs
+          noteResult({ kind: 'failed', reason: 'quota' }, Date.now() + 1e12);   // open for longer than any clock of the world runs
           const got = await walk(c, own, { accounts: [c.accounts[w]], folder: 'inbox', ...(text === undefined ? {} : { text }) }, record);
           expect([...got.ids].sort(), `${at}: ${w} inbox in an outage ${JSON.stringify(got.errors)}`).toEqual(text === undefined ? expected(w, 'inbox') : []);
           expect(got.unavailable, `${at}: ${w} inbox in an outage`).toBe(true);
         }
       }
-      __closeCircuitForTest({ malformedLimit: Infinity });
+      __closeCircuitForTest({ failureLimit: Infinity });
 
       // ----- (7) another spelling of the vault, and a mailbox that does not exist -----
       if (needsKnownFolder(policyOf('icloud'))) {

@@ -408,6 +408,29 @@ export function displayNameOf(f: ValidFields): string {
   return composeName({ family: f.family ?? '', given: f.given ?? '', middle: f.middle ?? '', prefix: f.prefix ?? '', suffix: f.suffix ?? '' });
 }
 
+/**
+ * Every name (as `nameKey`) a card can be shown under: the FN and the name composed from N. Clients differ in which of the
+ * two they show (Apple devices compose it from N), so the duplicate-name rule looks at both. Empty names are left out.
+ */
+export function shownNameKeys(fn: string, n: CardData['n']): string[] {
+  const keys = [nameKey(fn), nameKey(composeName(n))].filter((k) => k.length > 0);
+  return keys.length === 2 && keys[0] === keys[1] ? [keys[0]!] : keys;
+}
+
+/** The N parts a new card created from `f` is written with (newCardText): only a full name goes into the given name. */
+function newNameParts(f: ValidFields): CardData['n'] {
+  const n = {
+    family: f.family ?? '', given: f.given ?? '', middle: f.middle ?? '', prefix: f.prefix ?? '', suffix: f.suffix ?? '',
+  };
+  if (composeName(n).length === 0 && f.fullName !== undefined) n.given = f.fullName;
+  return n;
+}
+
+/** `shownNameKeys` of the card newCardText writes for `f`. */
+export function newCardNameKeys(f: ValidFields): string[] {
+  return shownNameKeys(displayNameOf(f), newNameParts(f));
+}
+
 const IDENTITY_HINT = 'This contact was not created by the bridge: its name, nickname and organization can be filled in '
   + 'when empty but never changed or removed. Leave those fields out, or ask the owner to make this change in Apple Contacts.';
 const N_KEYS = ['family', 'given', 'middle', 'prefix', 'suffix'] as const;
@@ -419,10 +442,10 @@ type IdentityKey = 'fullName' | (typeof N_KEYS)[number] | 'nickname' | 'organiza
  * byte-for-byte); a field that is currently empty may be set; anything else — a change, a clear (null or '') — is
  * refused with gate_refused{reason:'contact_point_protected', field}. The current full name is the name the card
  * displays (FN, else the composed N, else the organization), and the name displayed after the edit must equal it.
- * Bridge-created cards: `f` unchanged. Never edits `doc`.
+ * Bridge-created cards: a copy of `f`. Never edits `doc`.
  */
 export function protectIdentity(doc: VCardDoc, f: ValidFields): ValidFields {
-  if (isBridgeCreated(doc)) return f;
+  if (isBridgeCreated(doc)) return { ...f };
   const cur = readCard(doc);
   const out: ValidFields = { ...f };
   const refuse = (field: IdentityKey): never => {
@@ -540,6 +563,28 @@ function setRev(doc: VCardDoc, now: number): void {
 }
 
 /**
+ * A rename of a bridge-created card reaches both forms of its name, so no client keeps showing the old one. Edits `f` (the
+ * caller's copy): a new full name without any N part goes into the given name, as newCardText writes it; new N parts
+ * without a full name also set the FN, if the FN was the name composed from N until now.
+ */
+function keepNamesInStep(doc: VCardDoc, f: ValidFields): void {
+  const cur = readCard(doc);
+  const composed = nameKey(composeName(cur.n));
+  const parts = N_KEYS.some((k) => f[k] !== undefined);
+  if (f.fullName !== undefined && !parts) {
+    const key = nameKey(f.fullName);
+    if (key === nameKey(cur.fn) || key === composed) return;
+    for (const k of N_KEYS) f[k] = '';
+    f.given = f.fullName;
+  } else if (f.fullName === undefined && parts && composed.length > 0 && composed === nameKey(cur.fn)) {
+    const n = { ...cur.n };
+    for (const k of N_KEYS) if (f[k] !== undefined) n[k] = f[k]!;
+    const name = composeName(n);
+    if (name.length > 0) f.fullName = name;
+  }
+}
+
+/**
  * Applies validated fields to a card in place: protection first (SEC-46; throws before any edit), then minimal edits.
  * Untouched lines keep their original bytes. REV is set to `now`.
  */
@@ -549,6 +594,7 @@ export function applyFields(doc: VCardDoc, fields: ValidFields, now: number): vo
   const bridge = isBridgeCreated(doc);
   // Unchanged identity fields of a card the bridge did not create are dropped here, so their lines stay byte-for-byte.
   const f = protectIdentity(doc, fields);
+  if (bridge) keepNamesInStep(doc, f);
 
   if (f.fullName !== undefined) setSingle(doc, 'FN', escapeText(f.fullName));
   const nKeys = N_KEYS;
@@ -604,11 +650,8 @@ export function applyFields(doc: VCardDoc, fields: ValidFields, now: number): vo
  */
 export function newCardText(f: ValidFields, uid: string, now: number): string {
   if (!/^[0-9A-F-]{36}$/.test(uid)) throw new BridgeError('internal');
-  const n = {
-    family: f.family ?? '', given: f.given ?? '', middle: f.middle ?? '', prefix: f.prefix ?? '', suffix: f.suffix ?? '',
-  };
-  // A card with only a full name: put it in the given name so Apple devices (which compose from N) display it.
-  if (composeName(n).length === 0 && f.fullName !== undefined) n.given = f.fullName;
+  // A card with only a full name: it is put in the given name so Apple devices (which compose from N) display it.
+  const n = newNameParts(f);
   const fn = f.fullName ?? composeName(n);
   const doc = VCardDoc.parse([
     'BEGIN:VCARD', 'VERSION:3.0', `PRODID:${PRODID}`,

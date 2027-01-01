@@ -87,6 +87,7 @@ import { LEGACY_ACCOUNT } from '../config/binding-policy';
 import { getGatewayConfigFor } from '../config/load';
 import { modelConfigOf, type Family } from '../core/config';
 import { makeServiceContext, type AppDeps, type RequestScope, type ServiceContext } from '../core/context';
+import { noteErrorProvider, type ErrorProvider } from '../core/error-source';
 import { BridgeError } from '../core/errors';
 import { withIdempotency } from '../core/idempotency';
 import { realmIntact } from '../core/intrinsics';
@@ -1034,6 +1035,13 @@ export function mailFilterRefuses(spec: AnyToolSpec, args: unknown, entry: Surfa
   return MESSAGE_REFERENCES.some((k) => (isRecord(args) && own(args, k)) || (fixed !== null && own(fixed, k)));
 }
 
+/** The provider an error of this call is worded for (error-source.ts): null for iCloud, and while no account is known. */
+function providerOf(p: Prepared | null): ErrorProvider | null {
+  const kinds = new Set((p?.targets ?? []).map((vb) => restKindOfConnector(vb.binding.connector)));
+  if (kinds.size > 1) return 'other';
+  return kinds.has('gmail') ? 'Google' : kinds.has('m365') ? 'Microsoft' : null;
+}
+
 /**
  * One MCP call of a category tool, steps 1-10 (render, step 11, is registerBridgeTool's). Write tools: a call refused
  * before resolution is audited as today's fixed row (no targets); after it, over today's input form.
@@ -1078,6 +1086,8 @@ async function handleCall(spec: AnyToolSpec, args: unknown, t: ToolDeps, entry: 
     }
     return shown;
   } catch (e) {
+    const provider = providerOf(prepared);
+    if (provider !== null) noteErrorProvider(e, provider);
     if (spec.write && !audited) await writeAudit(t, spec.name, prepared?.legacy, { error: e }, prepared?.account ?? null, called);
     throw e;
   }

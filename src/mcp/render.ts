@@ -15,7 +15,8 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { cutWholeForCap, recutMiddle } from '../core/body-text';
 import { sanitizeText, sanitizeTree, truncateChars } from '../core/content';
-import { BridgeError, toToolError, type ErrorCode } from '../core/errors';
+import { errorProviderOf } from '../core/error-source';
+import { BridgeError, toToolError, type ErrorCode, type ToolErrorPayload } from '../core/errors';
 import { LIMITS } from '../core/limits';
 
 export const ENVELOPE_KEY = '⟦untrusted⟧';
@@ -166,9 +167,22 @@ export function renderSuccess(
   throw new BridgeError('too_large', { reason: 'result_too_large', limit: maxChars, hint: 'Lower limit or maxChars and retry.' });
 }
 
+/** The message of an error that is not iCloud's, or null for the fixed one of errors.ts (which names iCloud). Fixed texts only. */
+function messageFor(error: ToolErrorPayload['error'], e: unknown): string | null {
+  if (error.reason === 'mail_filter_unavailable') return "The owner's mail filter could not check this mail, so the call was refused.";
+  const provider = errorProviderOf(e);
+  if (provider === null) return null;
+  const who = provider === 'other' ? 'The provider of an account' : provider;
+  if (error.code === 'upstream_unavailable') return `${who} is temporarily unavailable; retry later.`;
+  if (error.code === 'upstream_auth_failed') return `${who} refused the account's sign-in. The owner must sign in to the account again on the owner page.`;
+  return null;
+}
+
 /** `isError: true` with one text block JSON.stringify(ToolErrorPayload); never leaks internals (§6.3, SEC-33). */
 export function renderError(e: unknown, cid: string): CallToolResult {
-  const payload = sanitizeTree(toToolError(e, cid));
+  const p = toToolError(e, cid);
+  const message = messageFor(p.error, e);
+  const payload = sanitizeTree(message === null ? p : { error: { ...p.error, message } });
   return textResult(JSON.stringify(payload), true);
 }
 

@@ -351,6 +351,22 @@ describe('VTIMEZONE observance rules', () => {
     return { ms: occ[0]!.startMs, skips, ms2: Date.now() - t0 };
   }
 
+  it('keeps a Lotus Notes VTIMEZONE: a time of day that only repeats the DTSTART changes nothing', () => {
+    const zone = (hour: number): string => zoneIcs('Eastern', [
+      ['BEGIN:STANDARD', 'DTSTART:19501029T020000', 'TZOFFSETFROM:-0400', 'TZOFFSETTO:-0500', `RRULE:FREQ=YEARLY;BYMINUTE=0;BYHOUR=${hour};BYDAY=-1SU;BYMONTH=10`, 'END:STANDARD'],
+      ['BEGIN:DAYLIGHT', 'DTSTART:19500402T020000', 'TZOFFSETFROM:-0500', 'TZOFFSETTO:-0400', 'RRULE:FREQ=YEARLY;BYMINUTE=0;BYHOUR=2;BYDAY=1SU;BYMONTH=4', 'END:DAYLIGHT'],
+    ]);
+    const kept = startOf(zone(2));
+    expect(kept.skips).toEqual([]);
+    expect(kept.ms).toBe(Date.UTC(2026, 10, 10, 14));   // 09:00 at -05:00, from the VTIMEZONE itself
+    expect(startOf(zone(3)).skips).toEqual(['vtimezone_unsafe']);
+  });
+
+  it('a yearly observance with no BY part (the same date every year) is a real shape; one with days but no month is not', () => {
+    expect(timezoneRuleCost(ICAL.Recur.fromString('FREQ=YEARLY'), W(1970, 1, 1), 2076).ok).toBe(true);
+    expect(timezoneRuleCost(ICAL.Recur.fromString('FREQ=YEARLY;BYMONTHDAY=5'), W(1970, 1, 1), 2076).ok).toBe(false);
+  });
+
   it('a hostile observance makes the VTIMEZONE unsafe: it is dropped and the zone comes from Intl (or the time floats)', () => {
     active = sentinel(2_000_000);
     const berlin = startOf(zoneIcs('Europe/Berlin', [standard('FREQ=MONTHLY;INTERVAL=48;BYDAY=5MO', '20250203T030000'), daylight('FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU')]));

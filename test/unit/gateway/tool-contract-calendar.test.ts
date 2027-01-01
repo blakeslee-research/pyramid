@@ -88,7 +88,7 @@ describe('row 11: calendar_list_events', () => {
     const { result } = enveloped(await callTool(h, 'calendar_list_events', range));
     expect(Object.keys(result)).toEqual([...FANOUT_KEYS, 'skipped', 'note']);
     expect(result.skipped).toBe(3);
-    expect(result.note).toMatch(/^3 recurring event\(s\) could not be expanded safely/);
+    expect(result.note).toMatch(/^3 event\(s\) could not be read or fully expanded/);
   });
 
   it('paging: a page with more gives a p2 handle; the next page is asked from the account\'s own cursor', async () => {

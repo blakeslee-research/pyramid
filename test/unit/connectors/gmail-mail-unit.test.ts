@@ -753,6 +753,22 @@ describe('S2 update: one modify per id, then trash', () => {
     expect(f.calls[0]).toEqual({ path: TRASH(ID1), maxBytes: J, timeoutMs: T, method: 'POST', body: new Uint8Array(0), bodyType: 'empty' });
   });
 
+  it('a move that Gmail did not carry out is reported for that message: an archived draft, mail still in Trash or Spam', async () => {
+    const labels: Record<string, string[]> = { [ID1]: ['DRAFT'], [ID2]: [] };
+    const a = writeSetup((m, p) => (m === 'POST' ? bearerResponse(200, { id: p.split('/')[6]!, labelIds: labels[p.split('/')[6]!]! }) : undefined));
+    const archive = await a.conn.resolveContainer({ role: 'archive' });
+    const out = await a.conn.update!([local(ID1), local(ID2)], { moveTo: { local: archive.local } });
+    expect(out.results.map((r) => [r.local, r.ok, r.error])).toEqual([[ID1, false, 'unsupported'], [ID2, true, null]]);
+    expect(out.firstFatal).toBe(null);
+    for (const held of ['TRASH', 'SPAM']) {
+      const b = writeSetup((m, p) => (m === 'POST' ? bearerResponse(200, { id: p.split('/')[6]!, labelIds: ['INBOX', held] }) : undefined));
+      const inbox = await b.conn.resolveContainer({ role: 'inbox' });
+      expect((await b.conn.update!([local(ID1)], { moveTo: { local: inbox.local } })).results, held).toMatchObject([{ ok: false, error: 'unsupported' }]);
+      // A change with no move is not affected by where the message is.
+      expect((await b.conn.update!([local(ID1)], { flagged: true })).results, held).toMatchObject([{ ok: true, error: null }]);
+    }
+  });
+
   it('Spam, Sent, Drafts and every other system label are never a destination: unsupported{move_unavailable}, no request', async () => {
     for (const label of ['SPAM', 'SENT', 'DRAFT', 'STARRED', 'UNREAD', 'IMPORTANT', 'CATEGORY_PROMOTIONS', 'CHAT']) {
       const { conn, f } = writeSetup(() => bearerResponse(200, {}));

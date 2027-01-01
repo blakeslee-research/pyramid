@@ -128,6 +128,26 @@ describe('addresses', () => {
     for (const l of h.split('\r\n')) expect(l.length).toBeLessThanOrEqual(78);
   });
 
+  it('never cuts an address list: every recipient is named, whole, however long the field gets', () => {
+    for (const many of [
+      Array.from({ length: 50 }, (_, i) => `person.number${i}@example.com`),
+      Array.from({ length: 50 }, (_, i) => `${'long-local-part-'.repeat(3)}${i}@${'sub.'.repeat(20)}example.com`),
+    ]) {
+      const h = formatAddressHeader('To', many);
+      expect(h.slice(3).replace(/\r\n/g, '').split(',').map((a) => a.trim())).toEqual(many);
+      for (const l of h.split('\r\n')) expect(l.length).toBeLessThanOrEqual(998);
+    }
+  });
+
+  it('never cuts a Message-ID list: written whole, and the newest ids are kept when it is read', () => {
+    const ids = Array.from({ length: 30 }, (_, i) => `<${'x'.repeat(50)}${i}@mail.example.com>`);
+    expect(formatHeader('References', ids.join(' '), 'structured').slice(11).trim().split(/\s+/)).toEqual(ids);
+    expect(validMessageIdList(ids.join(' '))).toEqual(ids.slice(-20));
+    // A hostile value: only whole ids from its end, in bounded work.
+    const huge = `${'<a@b> '.repeat(20_000)}${ids.join(' ')}`;
+    expect(validMessageIdList(huge)).toEqual(ids.slice(-20));
+  });
+
   it('bareAddresses normalizes, drops invalid entries and display-name forms, de-duplicates', () => {
     expect(bareAddresses(['A@x.example', 'a@x.example', 'Bob <b@x.example>', 'mailto:c@x.example', 7, 'nope'])).toEqual(['a@x.example', 'c@x.example']);
     expect(bareAddresses(undefined)).toEqual([]);

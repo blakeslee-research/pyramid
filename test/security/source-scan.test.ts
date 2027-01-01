@@ -2007,7 +2007,7 @@ export const MF_KEY_DEFINITION_FILES: readonly string[] = ['src/state/state-keys
  * `MF_WITHHELD` and `MF_TEST` the validator exports, and a literal that is only the prefix `mf-` (closed by its quote, or continued
  * by a template substitution), which a key could be built from.
  */
-const MF_KEY_SOURCE = "mf-(?:classify|withheld|test)|(?<![\\w$])(?:MF_CLASSIFY|MF_WITHHELD|MF_TEST)(?![\\w$])|(['\"`])mf-(?:\\1|\\$\\{)";
+const MF_KEY_SOURCE = "mf-(?:classify|withheld|unchecked|test)|(?<![\\w$])(?:MF_CLASSIFY|MF_WITHHELD|MF_UNCHECKED|MF_TEST)(?![\\w$])|(['\"`])mf-(?:\\1|\\$\\{)";
 
 export function scanMailFilterQuotaKeys(file: string, src: string, allowed: readonly string[] = MF_KEY_ALLOWED_FILES,
   definitions: readonly string[] = MF_KEY_DEFINITION_FILES): Violation[] {
@@ -2200,7 +2200,7 @@ describe('only the mail filter\'s verdict module writes an mf- quota key (F1; S3
     for (const f of [...MF_KEY_DEFINITION_FILES, ...MF_KEY_ALLOWED_FILES]) expect(scanMailFilterQuotaKeys(f, FILES.get(f)!, [], []).length, f).toBeGreaterThan(0);
     const naming = [...FILES].filter(([f, s]) => scanMailFilterQuotaKeys(f, s, [], []).length > 0).map(([f]) => f).sort();
     expect(naming).toEqual([...MF_KEY_DEFINITION_FILES, ...MF_KEY_ALLOWED_FILES].sort());
-    for (const name of ['MF_CLASSIFY', 'MF_WITHHELD', 'MF_TEST']) expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(new RegExp(`export const ${name}\\b`));
+    for (const name of ['MF_CLASSIFY', 'MF_WITHHELD', 'MF_UNCHECKED', 'MF_TEST']) expect(stripSource(FILES.get('src/state/state-keys.ts')!).code).toMatch(new RegExp(`export const ${name}\\b`));
     // The writer is accepted only through the list.
     expect(scanMailFilterQuotaKeys('src/gateway/mail-filter/verdicts.ts', "const k = 'mf-test@g';")).toEqual([]);
     expect(scanMailFilterQuotaKeys('src/gateway/mail-filter/enforce.ts', "const k = 'mf-test@g';")).toHaveLength(1);
@@ -3435,7 +3435,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/connectors/graph-mail/index.ts', 'src/connectors/graph-mail/manifest.ts', 'src/connectors/icloud-calendar/index.ts', 'src/connectors/icloud-calendar/manifest.ts', 'src/connectors/icloud-contacts/index.ts', 'src/connectors/icloud-contacts/manifest.ts', 'src/connectors/icloud-mail/index.ts',
       'src/connectors/icloud-mail/manifest.ts', 'src/connectors/imap/index.ts', 'src/connectors/imap/manifest.ts',
       'src/core/address.ts', 'src/core/body-text.ts', 'src/core/config.ts', 'src/core/content.ts', 'src/core/context.ts',
-      'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
+      'src/core/crypto.ts', 'src/core/egress.ts', 'src/core/error-source.ts', 'src/core/errors.ts', 'src/core/etag.ts', 'src/core/gate.ts', 'src/core/http.ts',
       'src/core/idempotency.ts', 'src/core/ids.ts', 'src/core/intrinsics.ts', 'src/core/limits.ts', 'src/core/link-render.ts', 'src/core/list-unsubscribe.ts',
       'src/core/log.ts', 'src/core/owner-host.ts', 'src/core/policy.ts', 'src/core/provider-endpoints.ts',
       'src/core/retry.ts', 'src/core/secrets.ts', 'src/core/state.ts', 'src/core/transport.ts', 'src/gateway/account-state.ts',
@@ -3470,7 +3470,7 @@ describe('reach: the handles, the inspectors and the category kit have only thei
       'src/settings/basics-doc.ts', 'src/settings/basics-plan.ts', 'src/settings/canonical.ts', 'src/settings/doc.ts', 'src/settings/mail-filter-doc.ts', 'src/settings/mail-filter-plan.ts', 'src/settings/plan.ts', 'src/settings/provider-doc.ts', 'src/settings/provider-plan.ts', 'src/settings/store.ts', 'src/settings/tools-doc.ts', 'src/settings/transfer.ts', 'src/settings/validate.ts', 'src/settings/web-doc.ts', 'src/settings/web-plan.ts',
       'src/state/bridge-state.ts', 'src/state/state-keys.ts',
     ]);
-    expect(live.size).toBe(218); // S5b: 211 + 7 (the settings file and the Settings page: src/settings/{basics-doc,basics-plan,transfer}.ts, src/auth/{settings-form,restore-view}.ts, src/auth/pages/{settings,restore}.ts). S5a: 205 + 6 (accounts at other providers: src/core/provider-endpoints.ts, src/settings/provider-{doc,plan}.ts, src/gateway/provider-check.ts, src/auth/provider-form.ts, src/auth/pages/provider-account.ts). S4: 196 + 9 (the web tools: src/core/owner-host.ts, src/settings/web-{doc,plan}.ts, src/gateway/web-tools/{register,request,run}.ts, src/auth/web-tools-{form,test}.ts, src/auth/pages/web-tools.ts). F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
+    expect(live.size).toBe(219); // Merge of the 2026-12-31 review fixes: 218 + 1 (src/core/error-source.ts: which provider an error came from). S5b: 211 + 7 (the settings file and the Settings page: src/settings/{basics-doc,basics-plan,transfer}.ts, src/auth/{settings-form,restore-view}.ts, src/auth/pages/{settings,restore}.ts). S5a: 205 + 6 (accounts at other providers: src/core/provider-endpoints.ts, src/settings/provider-{doc,plan}.ts, src/gateway/provider-check.ts, src/auth/provider-form.ts, src/auth/pages/provider-account.ts). S4: 196 + 9 (the web tools: src/core/owner-host.ts, src/settings/web-{doc,plan}.ts, src/gateway/web-tools/{register,request,run}.ts, src/auth/web-tools-{form,test}.ts, src/auth/pages/web-tools.ts). F1: 184 + 12 (the mail filter, see the list). Before F1: + 1 (src/auth/favicon.ts: the site icon, merged from main). S3: 177 + 6 (see the list; confirmed against the real closure by the S3 integrator). S2: 165 + 12 (see the list). S1a: 160 + the five owner panel page modules src/auth/pages/*.ts. D6c (confirmed by the test run: 166 - the service registry - the five facade shims src/{mail/service,linked/graph,linked/gmail,calendar/service,contacts/service}.ts). Before D6c, D6b stage 2: + 5 (gateway/{cursors,fanout,quotas,resolve}.ts, mcp/tools/accounts.ts). D6b stage 1: 157 + 7 (gateway/tools and the entry and tools of the three categories) - 3 (src/mcp/tools/{mail,calendar,contacts}.ts: no longer imported by live code); the facade shims and the service registry were still in the bundle until D6c
   });
 
   it('flags a value import of a pinned module from any other file, in every form, and accepts type-only imports and listed importers', () => {

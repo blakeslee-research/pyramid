@@ -90,6 +90,8 @@ The owner can hide mail by sender, folder, subject, built-in category or an opti
 
 Findings from security reviews are kept as [regression tests](test/review). In this checkout, two configuration tests in `test/security/config.test.ts` fail on purpose: they require placeholders, and `wrangler.jsonc` holds a real deployment's values.
 
+Every push to `main` and every pull request [runs these on GitHub](.github/workflows/checks.yml), through the same `scripts/deploy-checked.sh --checks-only` that precedes a deploy: it accepts those two failures and no other. The rehearsal and the integration tests are left to run by hand.
+
 ## Limits, stated plainly
 
 - **It cannot stop exfiltration through the agent's other tools.** If the same session can browse the web or call another service, whatever it reads here can leave that way. This is true of any mail connector. See [Security](docs/SECURITY.md).

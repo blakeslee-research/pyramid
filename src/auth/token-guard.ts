@@ -23,7 +23,7 @@ import type { AppDeps } from '../core/context';
 import { b64urlDecode, sha256Hex, timingSafeEqualStr } from '../core/crypto';
 import { jsonResponse } from '../core/http';
 import type { ControlState } from '../core/state';
-import { ISSUED_TOKEN_RE, decodeUtf8, errName, hasMediaType, readBodyLimited } from './edge';
+import { ISSUED_TOKEN_RE, chargeRateLimit, decodeUtf8, errName, hasMediaType, readBodyLimited } from './edge';
 import { OWNER_USER_ID, oauthHelpers } from './provider';
 
 export const TOKEN_BODY_MAX = 8192;
@@ -45,6 +45,9 @@ export interface TokenGuardOptions {
   control?: ControlState;
   /** Correlation id for log lines. */
   cid?: string;
+  /** Own mode: the address group's rate limit is spent, and this is its answer. Only a request that names the owner's client goes
+   *  on, charged to that client's own budget. */
+  limited?: Response;
 }
 
 type BasicCredentials = { kind: 'none' } | { kind: 'malformed' } | { kind: 'credentials'; clientId: string };
@@ -143,7 +146,10 @@ export async function readGrantFacts(deps: AppDeps, grantId: string): Promise<Gr
 export async function guardToken(req: Request, deps: AppDeps, opts: TokenGuardOptions = {}): Promise<TokenGuardResult> {
   const { cfg, log, state } = deps;
   const cid = opts.cid;
+  /** True once the request named the owner's own client: until then a spent address budget answers everything. */
+  let ours = opts.limited === undefined;
   const reject = (status: number, error: string, reason: string, headers?: HeadersInit): TokenGuardResult => {
+    if (!ours && opts.limited !== undefined) return { response: opts.limited };
     log.warn('auth_reject', { cid, route: '/token', status, code: error, reason });
     return { response: jsonResponse(status, { error }, headers) };
   };
@@ -182,6 +188,11 @@ export async function guardToken(req: Request, deps: AppDeps, opts: TokenGuardOp
   }
   if (!ids.every(allowed)) return reject(401, 'invalid_client', 'client_pin', basicChallenge);
   const clientId = ids[0] ?? '';
+  if (!ours) {
+    const spent = await chargeRateLimit(deps.env.RL_AUTH, `client:${await sha256Hex(clientId)}`, deps, { cid: cid ?? '', route: '/token', method: req.method, reason: 'client' });
+    if (spent !== null) return { response: spent };
+    ours = true;
+  }
   /** The DO's grant epoch (P-2), from the control state the edge guard loaded when there is one. */
   const notBefore = async (): Promise<number> => {
     control ??= await state.getControl();

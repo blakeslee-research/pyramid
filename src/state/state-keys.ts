@@ -109,8 +109,9 @@ function isWebMinuteKey(key: string): boolean {
 }
 
 // The mail-filter counters (S3 ships the grammar, the next step writes them: SEC-105, readers first, exactly as for the `web-`
-// keys above). All four are per UTC day: `mf-classify@m:<account>` is one mail account's AI-classifier calls, `mf-classify@g` the
-// global classifier calls, `mf-withheld@m:<account>` one account's messages the filter withheld, `mf-test@g` the global
+// keys above). All are per UTC day: `mf-classify@m:<account>` is one mail account's AI-classifier calls, `mf-classify@g` the
+// global classifier calls, `mf-withheld@m:<account>` one account's messages the filter withheld, `mf-unchecked@m:<account>` how many of those
+// could not be checked (added 2026-12-31; its writer and reader tolerate a Durable Object that does not know it yet), `mf-test@g` the global
 // filter-test calls. `<account>` is the account-id grammar (`icloud` allowed: the key is a family of its own, not a bare
 // legacy key). Nothing in src/ writes an `mf-` key in S3 (a source-scan rule with an empty allow-list pins that); the rows
 // expire with their day, so accountPurge needs no row for them. quotaKeyFor and storageKeyFor cannot produce them.
@@ -118,12 +119,13 @@ function isWebMinuteKey(key: string): boolean {
 /** The per-UTC-day mail-filter counters' action names. */
 export const MF_CLASSIFY = 'mf-classify';
 export const MF_WITHHELD = 'mf-withheld';
+export const MF_UNCHECKED = 'mf-unchecked';
 export const MF_TEST = 'mf-test';
 
-/** `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>` or `mf-withheld@m:<account>`: a per-UTC-day mail-filter key. */
+/** `mf-classify@g`, `mf-test@g`, `mf-classify@m:<account>`, `mf-withheld@m:<account>` or `mf-unchecked@m:<account>`: a per-UTC-day mail-filter key. */
 function isMailFilterDailyKey(key: string): boolean {
   if (key === `${MF_CLASSIFY}@g` || key === `${MF_TEST}@g`) return true;
-  for (const action of [MF_CLASSIFY, MF_WITHHELD]) {
+  for (const action of [MF_CLASSIFY, MF_WITHHELD, MF_UNCHECKED]) {
     const prefix = `${action}@m:`;
     if (key.startsWith(prefix) && isAccountId(key.slice(prefix.length))) return true;
   }

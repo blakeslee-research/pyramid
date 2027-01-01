@@ -177,13 +177,22 @@ describe('step 6: rate limits (SEC-34)', () => {
   it('answers 429 with Retry-After: 60 before touching the Durable Object', async () => {
     const t = createTestDeps({ env: { RL_MCP: fakeRateLimit(false), RL_AUTH: fakeRateLimit(false) } });
     t.state.killSwitch = true;
-    for (const path of ['/mcp', '/token', '/authorize', '/owner']) {
+    for (const path of ['/mcp', '/authorize', '/owner']) {
       const { res } = await guard(t, req(path, { method: 'POST' }));
       expect(res?.status).toBe(429);
       expect(res?.headers.get('Retry-After')).toBe('60');
       expect(await res?.json()).toEqual({ error: 'rate_limited' });
     }
     expect(t.state.calls).toHaveLength(0);
+  });
+  it('a POST /token over its address budget goes on to the token guard with the 429 in hand (own mode); any other is answered', async () => {
+    const t = createTestDeps({ env: { RL_AUTH: fakeRateLimit(false) } });
+    const own = await guard(t, req('/token', { method: 'POST' }));
+    expect(own.res).toBeNull();
+    expect(own.scope.tokenLimited?.status).toBe(429);
+    expect((await guard(t, req('/token'))).res?.status).toBe(429);
+    const cimd = createTestDeps({ env: { OAUTH_CLIENT_MODE: 'cimd', RL_AUTH: fakeRateLimit(false) } });
+    expect((await guard(cimd, req('/token', { method: 'POST' }))).res?.status).toBe(429);
   });
   it('allows the request when a binding is missing or failing', async () => {
     const missing = createTestDeps({ env: { RL_MCP: undefined, RL_AUTH: undefined } });

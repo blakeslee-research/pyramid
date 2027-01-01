@@ -104,7 +104,8 @@ export const WEBAUTHN_HELPERS_JS: string = String.raw`(function () {
     csrf: 'The page is out of date. Reload it and try again.',
     duplicate: 'That passkey is already enrolled.',
     too_many: 'The maximum number of passkeys is enrolled.',
-    no_passkey: 'No passkey is enrolled yet.'
+    no_passkey: 'No passkey is enrolled yet.',
+    passkey_needed: 'Confirm with a passkey you already use here. Reload this page to try again.'
   };
   function errorText(r) {
     var code = r && r.body && typeof r.body.error === 'string' ? r.body.error : '';
@@ -238,6 +239,42 @@ export const WEBAUTHN_HELPERS_JS: string = String.raw`(function () {
     });
   }
 
+  // The action forms that need a passkey (data-passkey): the server binds the request options to exactly this form, the answer
+  // goes into the hidden "stepup" field, then the form is submitted as a normal same-origin form POST.
+  function passkeyForms() {
+    var forms = doc.querySelectorAll('form[data-passkey]');
+    for (var i = 0; i < forms.length; i++) {
+      (function (f) {
+        function val(name) { var el = f.querySelector('input[name="' + name + '"]'); return el ? el.value : undefined; }
+        var button = f.querySelector('button[type="submit"]');
+        var status = f.querySelector('.status');
+        function say(text) { if (status) { status.textContent = text; } }
+        var sent = false;
+        f.addEventListener('submit', function (ev) {
+          if (sent || ev.defaultPrevented) { return; }
+          ev.preventDefault();
+          if (!window.PublicKeyCredential || !navigator.credentials) { say('This browser does not support passkeys.'); return; }
+          if (button) { button.disabled = true; }
+          say('Confirm with your passkey.');
+          post('/owner/action/options', { csrf: val('csrf'), at: val('at'), action: val('action'), credentialId: val('credentialId') })
+            .then(function (r) {
+              if (!r.ok) { throw r; }
+              return navigator.credentials.get({ publicKey: requestOptions(r.body.options) }).then(function (cred) {
+                f.querySelector('input[name="stepup"]').value = JSON.stringify({ challenge: r.body.options.challenge, assertion: assertionJSON(cred) });
+                sent = true;
+                say('');
+                f.submit();
+              });
+            })
+            .catch(function (e) {
+              if (button) { button.disabled = false; }
+              say(e && typeof e.status === 'number' ? errorText(e) : 'The passkey prompt was cancelled or failed. Nothing was changed.');
+            });
+        });
+      })(forms[i]);
+    }
+  }
+
   // "Copy" buttons: data-copy names the element whose text is copied (the redirect address on the Provider apps page).
   function copyButtons() {
     var buttons = doc.querySelectorAll('button[data-copy]');
@@ -265,27 +302,49 @@ export const WEBAUTHN_HELPERS_JS: string = String.raw`(function () {
         });
       })(forms[i]);
     }
+    passkeyForms();
     stepUp();
     copyButtons();
     var add = byId('add-passkey');
     if (!add) { return; }
+    // Two clicks, because some browsers allow one passkey prompt per click: confirm with a passkey that is already enrolled,
+    // then create the new one.
+    var label = add.textContent;
+    var confirmed = null;
+    function startOver(e) {
+      confirmed = null;
+      add.textContent = label;
+      failure('passkey-status', add)(e);
+    }
     add.addEventListener('click', function () {
       if (!supported('passkey-status')) { return; }
       var csrf = add.getAttribute('data-csrf');
+      add.disabled = true;
+      if (confirmed === null) {
+        setStatus('passkey-status', 'First confirm with a passkey you already use here.');
+        post('/owner/passkeys/options', { csrf: csrf })
+          .then(function (r) {
+            if (!r.ok) { throw r; }
+            return navigator.credentials.get({ publicKey: requestOptions(r.body.confirm) }).then(function (cred) {
+              confirmed = { options: r.body.options, stepup: JSON.stringify({ challenge: r.body.confirm.challenge, assertion: assertionJSON(cred) }) };
+              add.textContent = 'Create the new passkey';
+              add.disabled = false;
+              setStatus('passkey-status', 'Confirmed. Now create the new passkey.');
+            });
+          })
+          .catch(startOver);
+        return;
+      }
       var nameEl = byId('new-passkey-name');
       var name = nameEl ? nameEl.value : '';
-      add.disabled = true;
+      var c = confirmed;
       setStatus('passkey-status', 'Create the new passkey.');
-      post('/owner/passkeys/options', { csrf: csrf })
-        .then(function (r) {
-          if (!r.ok) { throw r; }
-          return navigator.credentials.create({ publicKey: creationOptions(r.body.options) });
-        })
-        .then(function (cred) { return post('/owner/passkeys/verify', { csrf: csrf, name: name, response: registrationJSON(cred) }); })
+      navigator.credentials.create({ publicKey: creationOptions(c.options) })
+        .then(function (cred) { return post('/owner/passkeys/verify', { csrf: csrf, name: name, response: registrationJSON(cred), stepup: c.stepup }); })
         .then(function (r) {
           if (r.ok && localPath(r.body.redirectTo)) { window.location.assign(r.body.redirectTo); } else { throw r; }
         })
-        .catch(failure('passkey-status', add));
+        .catch(startOver);
     });
   }
 

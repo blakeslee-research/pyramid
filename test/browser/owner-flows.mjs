@@ -521,12 +521,17 @@ try {
   step('3b. Add a second passkey');
   await budget(8);
   const savedA = await creds(authA);
-  await removeAuthenticator(authA); // "another device"
-  const authB = await addAuthenticator();
   await page.fill('#new-passkey-name', 'Phone');
   const addOpts = page.waitForResponse((x) => x.url().endsWith('/owner/passkeys/options'));
   await page.click('#add-passkey');
   const addOptsBody = await (await addOpts).json();
+  // First click: confirmed with the passkey that is already enrolled. Second click: the new one, on "another device".
+  const confirmedText = await waitStatus('passkey-status', /Confirmed/);
+  check('the first click confirms with an enrolled passkey and the button then offers to create the new one',
+    confirmedText === 'Confirmed. Now create the new passkey.' && (await page.locator('#add-passkey').textContent()) === 'Create the new passkey', confirmedText);
+  await removeAuthenticator(authA);
+  const authB = await addAuthenticator();
+  await page.click('#add-passkey');
   await page.waitForURL(`${ORIGIN}/owner/security?notice=passkey-added`, { timeout: 20_000 });
   check('second passkey added, and the owner stays on the Security page', (await page.locator('#notice').textContent()) === 'Passkey added.', page.url());
   check('add-passkey options exclude the enrolled credential and require a resident key',
@@ -1827,11 +1832,12 @@ try {
     (await page.locator('#notice').textContent()) === 'Passkey deleted.' && afterDelete.length === 1 && afterDelete[0].startsWith('Laptop')
       && (await page.locator('.danger').first().textContent())?.includes('Only one passkey is enrolled') && (await actionButton('passkey-delete').count()) === 0,
     afterDelete);
-  // The UI hides the button; the server must refuse a forged request too.
+  // The UI hides the button; the server must refuse a forged request too (one without a passkey confirmation never gets as far
+  // as the last-passkey rule, which test/unit/auth/owner.test.ts covers).
   const lastId = Buffer.from((await creds(authA2))[0].credentialId, 'base64').toString('base64url');
   const forged = await replayForm({ ...(await formFields('logout')), action: 'passkey-delete', credentialId: lastId });
-  check('a forged delete of the LAST passkey is refused by the server (303 to ?notice=passkey-last)',
-    forged.status === 303 && String(forged.headers.location ?? '').endsWith('/owner/security?notice=passkey-last'), { status: forged.status, location: forged.headers.location });
+  check('a forged delete of the LAST passkey is refused by the server (303 to ?notice=passkey-needed)',
+    forged.status === 303 && String(forged.headers.location ?? '').endsWith('notice=passkey-needed'), { status: forged.status, location: forged.headers.location });
   await goto('/owner/security?notice=passkey-last');
   check('the owner page then says "The last passkey cannot be deleted." and Laptop is still listed',
     (await page.locator('#notice').textContent()) === 'The last passkey cannot be deleted.' && (await page.locator('#passkeys tbody tr').count()) === 1);

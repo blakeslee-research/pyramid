@@ -121,7 +121,12 @@ export async function edgeGuard(req: Request, deps: AppDeps, scope: RequestScope
   if (!isMcp || issuedBearer(req) === null) {
     const ip = await ipKey(scope.clientIp);
     const limited = await chargeRateLimit(isMcp ? deps.env.RL_MCP : deps.env.RL_AUTH, isMcp ? `anon:${ip}` : ip, deps, { cid, route: path, method });
-    if (limited !== null) return limited;
+    if (limited !== null) {
+      // Claude's requests come from addresses that all of its users share, so strangers can spend this budget. A token request
+      // that names the owner's own client (a random id nobody else has) then gets a budget of its own: token-guard.ts.
+      if (path !== '/token' || method !== 'POST' || cfg.oauth.mode !== 'own') return limited;
+      scope.tokenLimited = limited;
+    }
   }
 
   // 7. Kill switches for /mcp and /token; control state for the browser routes that need it.

@@ -27,7 +27,7 @@ import { capFor, type EffectivePolicy } from '../../../core/policy';
 import type { ContactsCallContext, ContactsOperation } from '../../../gateway/contacts-call';
 import type { Checked, ToolLogReason } from '../../../gateway/contract';
 import { VCardDoc } from '../../../protocols/vcard/vcard';
-import { applyFields, displayNameOf, isGroupCard, nameKey, newCardText, readCard, type ValidFields } from '../../../protocols/vcard/vcard-map';
+import { applyFields, isGroupCard, nameKey, newCardNameKeys, newCardText, readCard, shownNameKeys, type ValidFields } from '../../../protocols/vcard/vcard-map';
 import type { ContactsConnector } from '../dto';
 import { entryFor, isPerson, parseSummary, syncIndex } from '../index';
 import type { ContactsOpsEnv } from './search';
@@ -84,20 +84,20 @@ async function indexAfterWrite(ctx: ContactsCallContext, book: string,
 }
 
 /**
- * Refuses a display name that another contact already has (under nameKey), after bringing the index up to date
+ * Refuses a name (nameKey) that another contact is already shown under, by its FN or by the name composed from its N parts,
+ * after bringing the index up to date
  * (a failing sync fails closed). `selfPath` is the card being renamed (not a duplicate of itself).
  */
 export async function refuseDuplicateName(env: ContactsOpsEnv, ctx: ContactsCallContext, conn: CheckedContactsConnector,
-  display: string, selfPath: string | null): Promise<void> {
-  const key = nameKey(display);
-  if (key.length === 0) return;
+  names: readonly string[], selfPath: string | null): Promise<void> {
+  if (names.length === 0) return;
   const synced = await syncIndex({ conn, ctx });
   let found = false;
   const ids: string[] = [];
   for (const e of synced.entries) {
     if (e.href === selfPath) continue;
     const s = parseSummary(e.summaryJson);
-    if (!isPerson(s) || nameKey(s.fn) !== key) continue;
+    if (!isPerson(s) || !(names.includes(nameKey(s.fn)) || (s.composed !== undefined && names.includes(nameKey(s.composed))))) continue;
     found = true;
     try {
       if (ids.length < DUPLICATE_IDS_MAX) ids.push(encodePathId('c1', e.href));
@@ -139,7 +139,7 @@ export function createOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     const { fields } = i;
     await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
     // No second contact under an existing name (after the quota, which is charged before any request, SEC-22).
-    await refuseDuplicateName(env, ctx, conn, displayNameOf(fields), null);
+    await refuseDuplicateName(env, ctx, conn, newCardNameKeys(fields), null);
     const book = await conn.book();
     const uid = crypto.randomUUID().toUpperCase();
     const path = `${book}${uid}.vcf`;
@@ -162,7 +162,8 @@ export function updateOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
     const cur = await readForWrite(ctx, conn, path, etag);
     // D-FIX-QUOTA: charged once the tag has matched (was: before the book and the snapshot).
     await ctx.quota('contact-writes', capFor(policy, 'contact-writes'));
-    const nameBefore = nameKey(readCard(cur.doc).fn);
+    const before = readCard(cur.doc);
+    const namesBefore = shownNameKeys(before.fn, before.n);
     try {
       applyFields(cur.doc, fields, env.now());
     } catch (e) {
@@ -170,8 +171,9 @@ export function updateOp(env: ContactsOpsEnv, policy: EffectivePolicy, i: Checke
       throw e;
     }
     // A rename (bridge-created cards, or filling in an empty name) may not take another contact's name.
-    const nameAfter = readCard(cur.doc).fn;
-    if (nameKey(nameAfter) !== nameBefore) await refuseDuplicateName(env, ctx, conn, nameAfter, path);
+    const after = readCard(cur.doc);
+    const newNames = shownNameKeys(after.fn, after.n).filter((k) => !namesBefore.includes(k));
+    if (newNames.length > 0) await refuseDuplicateName(env, ctx, conn, newNames, path);
     const text = cur.doc.toString();
     const backupId = await ctx.backup('update');
     const put = await conn.putCard(path, text, cur.etag);

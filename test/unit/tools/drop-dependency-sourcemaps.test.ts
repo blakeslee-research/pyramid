@@ -32,4 +32,14 @@ describe('dropDependencySourcemaps', () => {
     expect(isDependencyId(id)).toBe(false);
     expect(run(id)).toBeNull();
   });
+
+  it('with src: true also drops the maps of the project\'s src/ modules, and of no other module of ours', () => {
+    const plugin = dropDependencySourcemaps({ src: true });
+    (plugin.configResolved as unknown as (config: { root: string }) => void)({ root: '/repo' });
+    const withSrc = (id: string): ReturnType<TransformFn> => (plugin.transform as unknown as TransformFn).call({}, 'export const x = 1;', id);
+    for (const id of ['/repo/src/gateway/routes.ts', '/repo/src/connectors/imap/index.ts?raw', '/repo/node_modules/zod/index.js']) {
+      expect(withSrc(id), id).toEqual({ code: 'export const x = 1;', map: { mappings: '' } });
+    }
+    for (const id of ['/repo/test/security/scan-lib.ts', '/repo/test/unit/src/x.ts', '/other/src/x.ts']) expect(withSrc(id), id).toBeNull();
+  });
 });

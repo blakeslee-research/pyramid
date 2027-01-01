@@ -308,7 +308,11 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // existing forms, and auditQuery's comment now says it reads its window once; git diff showed only additions, so every key the copies use
   // is accepted and refused exactly as before.
   // S4: one comment (the web quota keys now have a writer); no code changed.
-  'src/core/state.ts': 'd0bbed491afa385ae8dd7246a074bc064dc1867a95cdbd4608551dc05fd57da3',
+  // 2026-12-31 review fixes: enrollCredential's 'add' gains an optional sessionHash and the outcome 'no_session', and deleteCredential an optional
+  // keepSession (types and comments only); no copy calls either method.
+  // 2026-12-31 smaller review items: the quota key type gains mf-unchecked@m:<account> (a wider type and a comment); no copy writes it.
+  // 2027-01-01 merge of both: the file holds exactly those changes together.
+  'src/core/state.ts': 'ce6ee47c4e436d8819b6e6f8a668c9315dc73c1cb2be5a2c8696c0de87ab1093',
   // S5a (2026-12-31): davCircuitPort passes a `disabled` from the fingerprint on instead of `internal`. The Worker secret's
   // fingerprint (the copies' and iCloud's) hashes '' for a missing secret and never throws that, so their answers are unchanged.
   'src/gateway/account-state.ts': '73f451abac7aa321e51f0015b0f70a84966c419fdeafac37869e66da2d837a9f',
@@ -318,12 +322,21 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   'src/protocols/dav/xml.ts': 'd61ac0af1a311cf13a9d1b05e4e9a64f36a1b9f21125d4c100422a1309bf4e4b',
   // D6b: two declared fixes that move BOTH sides of the comparison (re-pinned counts in facade-differential.test.ts):
   // D-FIX-ALARM (stripEmailAlarms no longer skips the alarm after one it removes) and D-FIX-URL (an empty URL reads null).
-  'src/protocols/ical/ical-map.ts': '807765b1bc18c8f8b51d1c760345114d8b83bf761ee4037f2f1005a2dbd73955',
+  // 2026-12-31 review fixes: new times on a whole series move its exceptions along (moveSeries), and a date-only UNTIL ends with the
+  // event's own day; both are declared behaviour changes, tested in test/unit/calendar/series-move.test.ts. Every other edit is as before.
+  // 2026-12-31 smaller review items: a new guest list keeps the reply, role and name of each guest already on the event, and is refused when it
+  // would uninvite them all because one person is not allowlisted; declared in the calendar tests, and unchanged for an event without guests.
+  'src/protocols/ical/ical-map.ts': 'ed85fd0397038dec2092e00da90bd81252275ed4db692a7235eedc721b285a03',
   'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
-  'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
+  // 2026-12-31 smaller review items: timezoneShapeOk also accepts a BYHOUR, BYMINUTE or BYSECOND equal to the DTSTART's (Lotus Notes) and a plain
+  // FREQ=YEARLY; the work caps are unchanged.
+  'src/protocols/ical/rrule-safety.ts': 'ec5ecc4fe1a147d86cf3e66c9cb6c399abf3e17a7e8d823c3771e5a03f7deba8',
   'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',
   // S4: one comment (the web quota keys now have a writer); no code changed.
-  'src/state/state-keys.ts': '33cba25758ea2d6c965f2c8eb972801494e2419e84e0992caab5465f8525407e',
+  // 2026-12-31 smaller review items: isDailyQuotaKey and isQuotaKey also accept mf-unchecked@m:<account>; every key the copies use is accepted
+  // and refused as before.
+  // 2027-01-01 merge of both: the file holds exactly those changes together.
+  'src/state/state-keys.ts': '078bb70424f2e42baf71a53f46dd6fb74d3d5b4b67e861928286691e4c5ec228',
 });
 
 /**

@@ -21,7 +21,7 @@ import type { ContactSummary } from '../../core/services';
 import type { ContactsCallContext } from '../../gateway/contacts-call';
 import type { Checked, ToolLog } from '../../gateway/contract';
 import { stripPhoto, VCardDoc } from '../../protocols/vcard/vcard';
-import { readCard } from '../../protocols/vcard/vcard-map';
+import { composeName, nameKey, readCard } from '../../protocols/vcard/vcard-map';
 import type { ContactsConnector, FetchedCardDto } from './dto';
 
 const APPLY_CHUNK = 500;
@@ -34,7 +34,10 @@ const LIST_MAX = 20;
 const EMAIL_MAX = 254;
 const PHONE_MAX = 64;
 
-export interface PersonSummary { v: 1; uid: string | null; fn: string; org: string | null; emails: string[]; phones: string[]; search: string }
+/** `composed`: the name composed from the N parts, present only when it is not the FN (nameKey); clients may show either. */
+export interface PersonSummary {
+  v: 1; uid: string | null; fn: string; composed?: string; org: string | null; emails: string[]; phones: string[]; search: string;
+}
 export interface GroupSummary { v: 1; uid: string | null; fn: string; group: true; members: string[] }
 export interface BadSummary { v: 1; bad: true }
 export type Summary = PersonSummary | GroupSummary | BadSummary;
@@ -79,8 +82,10 @@ export function summarize(text: string): string {
     if (next.length > SEARCH_MAX) break;   // lists truncated to fit
     search = next;
   }
+  const composed = capStr(composeName(data.n), FN_MAX);
   const s: PersonSummary = {
-    v: 1, uid: data.uid, fn, org: data.organization === null ? null : capStr(data.organization, ORG_MAX), emails, phones, search,
+    v: 1, uid: data.uid, fn, ...(composed.length > 0 && nameKey(composed) !== nameKey(fn) ? { composed } : {}),
+    org: data.organization === null ? null : capStr(data.organization, ORG_MAX), emails, phones, search,
   };
   return JSON.stringify(s);
 }
@@ -96,7 +101,7 @@ export function parseSummary(json: string): Summary | null {
     const strs = (x: unknown): string[] => (Array.isArray(x) ? x.filter((e): e is string => typeof e === 'string') : []);
     if (v.group === true) return { v: 1, uid, fn, group: true, members: strs(v.members) };
     return {
-      v: 1, uid, fn, org: typeof v.org === 'string' ? v.org : null, emails: strs(v.emails), phones: strs(v.phones),
+      v: 1, uid, fn, ...(typeof v.composed === 'string' ? { composed: v.composed } : {}), org: typeof v.org === 'string' ? v.org : null, emails: strs(v.emails), phones: strs(v.phones),
       search: typeof v.search === 'string' ? v.search : '',
     };
   } catch {
