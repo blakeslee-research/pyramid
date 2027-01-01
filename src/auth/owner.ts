@@ -1743,7 +1743,7 @@ async function mailFilterView(deps: AppDeps, scope: RequestScope, snap: Settings
     return {
       id: a.id, label: a.label, own: filter !== null && hasOwnPolicy(filter, a.id), state: mailFilterState(snap, a.id),
       summary: shown ? policySummary(effective(a.id)) : '',
-      aiUsed: used?.classified ?? null, withheld: used?.withheld ?? null,
+      aiUsed: used?.classified ?? null, withheld: used?.withheld ?? null, unchecked: used?.unchecked ?? null,
     };
   });
   const known = target === '*' || list.some((a) => a.id === target);

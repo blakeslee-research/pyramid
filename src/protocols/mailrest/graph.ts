@@ -61,6 +61,8 @@ const GRAPH_ID_RE = /^[!-~]{1,512}$/;
 /** The size property, compared by value (Graph echoes it normalized, 'Integer 0xe08'). */
 const SIZE_ID_RE = /^integer\s+0x0*e08$/i;
 const KQL_DROP_RE = /[^\p{L}\p{N}@._+-]+/gu;
+/** What a searchable word holds: a letter or a digit. */
+const KQL_WORD_RE = /[\p{L}\p{N}]/u;
 /** The longest LocalId (the kit's isLocalId: 1 to 1,000 printable ASCII characters). */
 const LOCAL_ID_MAX = 1_000;
 
@@ -268,6 +270,16 @@ export function keptHeaders(list: readonly { readonly name: string; readonly val
 /** Search terms as KQL words, one property prefix per word (no quoting needed; characters KQL treats specially dropped). */
 export function kqlWords(prefix: string, v: string): string[] {
   return v.replace(KQL_DROP_RE, ' ').trim().split(' ').filter((w) => w.length > 0).slice(0, 20).map((w) => `${prefix}${w}`);
+}
+
+/** The first given term with no letter or digit (nothing KQL can search), else null. Left out of the query, such a term
+ *  would widen the search, to the whole folder when it is the only one. */
+export function unsearchableTerm(a: Pick<GraphSearchTerms, 'from' | 'to' | 'subject' | 'text'>): 'from' | 'to' | 'subject' | 'text' | null {
+  for (const k of ['from', 'to', 'subject', 'text'] as const) {
+    const v = a[k];
+    if (v !== undefined && v.trim().length > 0 && !kqlWords('', v).some((w) => KQL_WORD_RE.test(w))) return k;
+  }
+  return null;
 }
 
 /** What searchPath reads of a search (src/protocols/mailrest/common.ts SearchArgs fits it). */

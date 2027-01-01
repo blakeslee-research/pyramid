@@ -465,12 +465,23 @@ function normalizeAttendees(list: unknown): { emails: string[]; names: Map<strin
   return { emails, names };
 }
 
+const KEPT_ROLES = ['REQ-PARTICIPANT', 'OPT-PARTICIPANT', 'NON-PARTICIPANT', 'CHAIR'] as const;
+const KEPT_PARTSTATS = ['NEEDS-ACTION', 'ACCEPTED', 'DECLINED', 'TENTATIVE'] as const;
+const GUESTS_KEPT_HINT = 'Someone in attendees is not on the owner\'s allowlist, so nothing was changed and the event keeps the guests it has. '
+  + 'Leave that person out, or ask the owner to add them to the allowlist or invite them from Apple Calendar.';
+
 /**
  * Writes the participants of a §6.9 rule-2 decision onto `ev` (after removing any existing ones):
  * allow → `ORGANIZER:mailto:<MAIL_ADDRESS>` (no CN) plus one ATTENDEE each; stripped/none → none.
+ * A guest who was on `ev` already keeps their reply, role and name: the list names who is invited, not who starts again.
  * Returns the participant set written.
  */
 function writeNewParticipants(ev: ICAL.Component, gate: AttendeeGate, names: Map<string, string | null>, organizer: string | null): Set<string> {
+  const before = new Map<string, ICAL.Property>();
+  for (const p of ev.getAllProperties('attendee')) {
+    const n = normalizeAddress(rawValue(p));
+    if (n !== null && !before.has(n)) before.set(n, p);
+  }
   ev.removeAllProperties('organizer');
   ev.removeAllProperties('attendee');
   if (gate.decision !== 'allow') return new Set();
@@ -481,11 +492,21 @@ function writeNewParticipants(ev: ICAL.Component, gate: AttendeeGate, names: Map
     const n = normalizeAddress(addr);
     if (n === null) throw new BridgeError('internal');
     const p = ev.addPropertyWithValue('attendee', `mailto:${n}`);
-    const cn = sanitizeParam(names.get(n) ?? null);
+    const old = before.get(n);
+    const kept = (name: string): string | null => {
+      const v = old?.getParameter(name);
+      return typeof v === 'string' ? sanitizeParam(v) : null;
+    };
+    const cn = sanitizeParam(names.get(n) ?? null) ?? kept('cn');
     if (cn !== null) p.setParameter('cn', cn);
-    p.setParameter('role', 'REQ-PARTICIPANT');
-    p.setParameter('partstat', 'NEEDS-ACTION');
-    p.setParameter('rsvp', 'TRUE');
+    const token = (name: string, allowed: readonly string[], otherwise: string): string => {
+      const v = kept(name)?.toUpperCase();
+      return v !== undefined && allowed.includes(v) ? v : otherwise;
+    };
+    p.setParameter('role', token('role', KEPT_ROLES, 'REQ-PARTICIPANT'));
+    const partstat = token('partstat', KEPT_PARTSTATS, 'NEEDS-ACTION');
+    p.setParameter('partstat', partstat);
+    if (partstat === 'NEEDS-ACTION') p.setParameter('rsvp', 'TRUE');
     set.add(n);
   }
   return set;
@@ -938,6 +959,10 @@ export function editEvent(root: ICAL.Component, req: EditRequest, ctx: BuildCont
     if (changes.attendees !== undefined) {
       const { emails, names } = normalizeAttendees(changes.attendees);
       gate = decideNewAttendeesFor(ctx.gate, emails);
+      // Leaving everybody out is right for an event without guests; on one that has them it would uninvite them all.
+      if (gate.decision === 'stripped' && existing.decision === 'allow' && existing.attendees.length > 0) {
+        throw new BridgeError('gate_refused', { reason: 'participants_not_allowlisted', field: 'attendees', hint: GUESTS_KEPT_HINT });
+      }
       for (const t of attendeeTargets) {
         st.replaced.set(t, writeNewParticipants(t, gate, names, ctx.cfg.mail?.address ?? null));
         st.touched.add(t);

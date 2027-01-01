@@ -16,7 +16,7 @@ const BAD_ACCOUNTS = [
 ];
 const NON_STRINGS: readonly unknown[] = [undefined, null, 0, 1, true, {}, [], ['mf-test@g'], Symbol.iterator];
 
-const GOOD = ['mf-classify@g', 'mf-test@g', ...ACCOUNTS.map((a) => `mf-classify@m:${a}`), ...ACCOUNTS.map((a) => `mf-withheld@m:${a}`)];
+const GOOD = ['mf-classify@g', 'mf-test@g', ...ACCOUNTS.map((a) => `mf-classify@m:${a}`), ...ACCOUNTS.map((a) => `mf-withheld@m:${a}`), ...ACCOUNTS.map((a) => `mf-unchecked@m:${a}`)];
 
 describe('the mail-filter quota keys: the grammar (no writer until the mail-filter step)', () => {
   it('the action names', () => {
@@ -44,7 +44,7 @@ describe('the mail-filter quota keys: the grammar (no writer until the mail-filt
       'mf-classify@a:x', 'mf-classify@a:m365', 'mf-classify@a:icloud', 'mf-withheld@a:m365', 'mf-classify@t:work', 'mf-classify@w:ab', 'mf-classify@x:ab',
       'mf-classify@M:ab', 'mf-classify@G', 'mf-classify@g ', 'mf-classify@g@g', 'mf-classify@g:ab', 'mf-classify@m:ab@g', 'mf-classify@m:ab@m:cd', 'mf-classify@m:ab:cd',
       // the actions that exist only as global (`mf-test`) or only per account (`mf-withheld`)
-      'mf-withheld@g', 'mf-test@m:ab', 'mf-test@m:icloud', 'mf-test@a:ab', 'mf-test@t:work', 'mf-test@w:ab', 'mf-test@',
+      'mf-withheld@g', 'mf-unchecked@g', 'mf-unchecked', 'mf-unchecked@m:', 'mf-test@m:ab', 'mf-test@m:icloud', 'mf-test@a:ab', 'mf-test@t:work', 'mf-test@w:ab', 'mf-test@',
       // an unknown mf- action, the minute spelling, other names and case
       'mf-minute@g', 'mf-minute@m:ab', 'mf-classify-x@g', 'mf-classifys@g', 'mf-classif@g', 'mf-@g', 'mf@g', 'mf-unknown@g', 'mf-unknown@m:ab',
       'MF-CLASSIFY@g', 'Mf-Test@g', 'mf_classify@g', 'mf-classify_@g', 'web-classify@g', 'send@m:ab', 'imap-logins@m:ab', 'web-calls@m:ab', '@m:ab', 'm:ab', '@g',

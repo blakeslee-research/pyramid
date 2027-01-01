@@ -288,7 +288,8 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // is accepted and refused exactly as before.
   // 2026-12-31 review fixes: enrollCredential's 'add' gains an optional sessionHash and the outcome 'no_session', and deleteCredential an optional
   // keepSession (types and comments only); no copy calls either method.
-  'src/core/state.ts': 'c4ce98f9d68ed4213ef6662e1468d2340a23aead09be3f71374e6b3fbd434a9a',
+  // 2026-12-31 smaller review items: the quota key type gains mf-unchecked@m:<account> (a wider type and a comment); no copy writes it.
+  'src/core/state.ts': 'b8a032d4531010e1a20c5bec3daf635a186298a8e262bf0fca2a59ca65020a7e',
   'src/gateway/account-state.ts': '1f037d14a25aa37e8585c2d61c648f8f81aacdf2f4ccac7acd6493fa3fd61774',
   // D6c: the DavHome type import re-rooted (src/protocols/dav/discovery.ts deleted; the type comes from ./connector-io); no code changed.
   'src/protocols/dav/href.ts': 'c57684414035e7c715a849459cc352cf937cb0301ce4e9fadb8e7453feb3806f',
@@ -298,11 +299,17 @@ const CALENDAR_SHARED_MODULES: Readonly<Record<string, string>> = Object.freeze(
   // D-FIX-ALARM (stripEmailAlarms no longer skips the alarm after one it removes) and D-FIX-URL (an empty URL reads null).
   // 2026-12-31 review fixes: new times on a whole series move its exceptions along (moveSeries), and a date-only UNTIL ends with the
   // event's own day; both are declared behaviour changes, tested in test/unit/calendar/series-move.test.ts. Every other edit is as before.
-  'src/protocols/ical/ical-map.ts': '69d658c692cec3d5ed07b3c1b4f0cb2eb2005bcda8245314040d00a1a5dd9ff7',
+  // 2026-12-31 smaller review items: a new guest list keeps the reply, role and name of each guest already on the event, and is refused when it
+  // would uninvite them all because one person is not allowlisted; declared in the calendar tests, and unchanged for an event without guests.
+  'src/protocols/ical/ical-map.ts': 'ed85fd0397038dec2092e00da90bd81252275ed4db692a7235eedc721b285a03',
   'src/protocols/ical/recurrence.ts': 'b18fa5035993eafc95daa01357e14b71c6f6268eb793c2c39f1d0a351ea9c0db',
-  'src/protocols/ical/rrule-safety.ts': 'ae96e5572909b4c68e66edd4204dabcad9c172a8df7a64a1947d7d38e27911b6',
+  // 2026-12-31 smaller review items: timezoneShapeOk also accepts a BYHOUR, BYMINUTE or BYSECOND equal to the DTSTART's (Lotus Notes) and a plain
+  // FREQ=YEARLY; the work caps are unchanged.
+  'src/protocols/ical/rrule-safety.ts': 'ec5ecc4fe1a147d86cf3e66c9cb6c399abf3e17a7e8d823c3771e5a03f7deba8',
   'src/protocols/ical/vtimezone.ts': 'c8f288017ecb766d96cf94b36501c6a986a253d69e053343f3f208cfa55b3b38',
-  'src/state/state-keys.ts': '3073a1d95814d6b1d777cede9d9dac32b7e41d2301b889efa7b6334bd061b0d3',
+  // 2026-12-31 smaller review items: isDailyQuotaKey and isQuotaKey also accept mf-unchecked@m:<account>; every key the copies use is accepted
+  // and refused as before.
+  'src/state/state-keys.ts': 'b44d7555fc832dc47d00895977aeb2070fc74df62218f0c5e707815c53d69597',
 });
 
 /**

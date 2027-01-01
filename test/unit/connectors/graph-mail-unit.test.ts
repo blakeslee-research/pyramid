@@ -459,6 +459,17 @@ describe('search', () => {
     expectParses(MailSearchPageDto, page);
   });
 
+  it('a term with no letter or digit is refused before the request, never dropped (it would match the whole folder)', async () => {
+    const { f, conn } = setup(page1());
+    const c = await conn.resolveContainer({ ref: 'inbox', field: 'folder' });
+    const before = f.calls.length;
+    for (const q of [{ text: '???' }, { subject: '"!"' }, { from: '--', text: 'budget' }]) {
+      const e = await failure(conn.search({ container: c.local, ...q, includeSnippets: false }, { limit: 5, position: null }));
+      expect([e.code, e.detail.reason], JSON.stringify(q)).toEqual(['unsupported', 'search_criteria']);
+    }
+    expect(f.calls).toHaveLength(before);
+  });
+
   it('a Graph id of 1 to 5 characters (no legacy id) fails the search with internal, even where the client filter would drop it', async () => {
     const { conn } = setup(page1((p) => (p.endsWith('/messages') ? ok({ value: [graphMessage({ id: 'abcde', isRead: true })] }) : undefined)));
     const c = await conn.resolveContainer({ ref: 'inbox', field: 'folder' });

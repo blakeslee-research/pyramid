@@ -169,6 +169,16 @@ function gmailMoveOf(local: string): GmailMove {
   throw new BridgeError('unsupported', { reason: 'move_unavailable' });
 }
 
+/**
+ * True when a move out of Trash, Spam or Drafts left the message there, going by the labels Gmail answered. The connector may
+ * not remove TRASH or SPAM (GMAIL_NEVER_MODIFIED_LABELS), and a draft has no INBOX label to take away, so archiving one does
+ * nothing. Gmail does not document whether adding a label takes a message out of Trash, so its answer decides.
+ */
+function stillHeld(dest: string, labels: readonly string[]): boolean {
+  if (labels.includes('TRASH') || labels.includes('SPAM')) return true;
+  return (dest === ARCHIVE_LOCAL || dest === ALL_MAIL_LOCAL) && labels.includes('DRAFT');
+}
+
 /** True for a failure below the handle that leaves a non-idempotent POST's outcome unknown (network failure, timeout). */
 function isUnknownTransportFailure(e: unknown): boolean {
   if (!(e instanceof BridgeError) || e.code !== 'upstream_unavailable') return false;
@@ -444,10 +454,12 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
     return linkedStatusError('gmail', s, res.headers['retry-after'] ?? null);
   }
 
-  /** One modify (idempotent). */
-  async function modifyOne(gid: string, body: string): Promise<void> {
+  /** One modify (idempotent). Returns the labels the message has now, or null when the answer does not say. */
+  async function modifyOne(gid: string, body: string): Promise<string[] | null> {
     const res = await h.http({ route: 'message-modify', method: 'POST', path: modifyPath(gid), body });
     if (!isOk(res)) throw writeFailure('message-modify', res, false);
+    const m = parseGmailJson(res.body);
+    return m === null || !Array.isArray(m.labelIds) ? null : labelIdsOf(m);
   }
 
   /** One message to Trash (idempotent; no body at all). */
@@ -482,8 +494,13 @@ function createGmailMail(h: ConnectorHandles<unknown>): MailConnector {
         continue;
       }
       try {
-        if (body !== null) await modifyOne(id, body);
+        const now = body !== null ? await modifyOne(id, body) : null;
         if (move.trash) await trashOne(id);
+        else if (dest !== null && now !== null && stillHeld(dest, now)) {
+          // Nothing moved: only the flags of the change, if any, were applied.
+          results.push({ local: id, ok: false, newLocal: null, error: 'unsupported' });
+          continue;
+        }
         // Gmail ids never change: the new local is the id itself.
         results.push({ local: id, ok: true, newLocal: id, error: null });
         succeeded = true;

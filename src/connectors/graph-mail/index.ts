@@ -61,7 +61,7 @@ import {
   folderPagePath, FOLDERS_BASE, folderUrlPart, GRAPH_DRAFT_CREATE_PATH, GRAPH_FOLDER_REQUESTS_MAX, GRAPH_FOLDERS_MAX, GRAPH_OUTBOX_WELL_KNOWN, GRAPH_ROLES,
   headerListOf, isGraphId, isJsonObject, isoOrNull, isSkip, isSkipToken, keptHeaders, listedLocal, messageDescribePath, messageFlagsPath,
   messageFullPath, messageMetaPath, messageMovePath, messageRawPath, moveBody, moveDestinationOf, pageTokenOf, parseJsonObject,
-  rawAddressesOf, rawAddressOf, rebuiltPagePath, roleKeyword, searchPath, sizeOf, strOrNull, wellKnownName, wellKnownPath,
+  rawAddressesOf, rawAddressOf, rebuiltPagePath, roleKeyword, searchPath, sizeOf, strOrNull, unsearchableTerm, wellKnownName, wellKnownPath,
   type GraphFolder,
 } from '../../protocols/mailrest/graph';
 import { graphMail } from './manifest';
@@ -385,6 +385,7 @@ export function createGraphMail(h: ConnectorHandles<unknown>): MailConnector {
       if (f !== q.container || !(isSkipToken(t) || isSkip(t))) throw internal();
       token = t;
     }
+    if (unsearchableTerm(q) !== null) throw new BridgeError('unsupported', { reason: 'search_criteria' });
     const unreadOnly = q.unreadOnly === true;
     const flaggedOnly = q.flaggedOnly === true;
     const { path, clientFilter } = searchPath(entry.urlPart, {

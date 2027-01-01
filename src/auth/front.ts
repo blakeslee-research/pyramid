@@ -117,7 +117,9 @@ export function createAuthFront(
       const path = new URL(req.url).pathname;
 
       if (path === '/token' && req.method === 'POST') {
-        const guarded = await guardToken(req, deps, { control: scope.control, cid: scope.correlationId });
+        const guarded = await guardToken(req, deps, {
+          control: scope.control, cid: scope.correlationId, ...(scope.tokenLimited !== undefined ? { limited: scope.tokenLimited } : {}),
+        });
         if ('response' in guarded) return guarded.response;
         let res: Response;
         try {
