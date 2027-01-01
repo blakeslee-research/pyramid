@@ -225,7 +225,7 @@ describe('parseXml: structure limits', () => {
   });
 
   it('tolerates (documented) a few well-formedness slips of the underlying parser that carry no structure', () => {
-    // fast-xml-parser 5.12.0's validator accepts these; none can add elements, entities or namespaces.
+    // fast-xml-parser 5.12.2's validator accepts these; none can add elements, entities or namespaces.
     expect(parseXml('<a/>junk')).toEqual({ name: 'a', attrs: {}, children: [], text: '' });
     expect(parseXml('<a b="<"/>').attrs.b).toBe('<');
     expect(parseXml('<a>\u0001</a>').text).toBe('\u0001'); // raw C0 passes through; callers sanitize text (§6.8)
